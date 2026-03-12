@@ -1,0 +1,707 @@
+import { useState, useRef, useCallback } from 'react';
+import './index.css';
+import DentalAppViewer, { type DentalViewerRef } from './components/DentalAppViewer';
+import UploadScreen from './components/UploadScreen';
+import ProcessingOverlay from './components/ProcessingOverlay';
+import HeatmapLegend from './components/HeatmapLegend';
+import type { OcclusionResult } from './engine/OcclusionSolver';
+import OcclusionWorker from './engine/occlusionWorker?worker';
+import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
+import * as THREE from 'three';
+import OcclusionFeedbackModal from './components/OcclusionFeedbackModal';
+import { generateArchFingerprint, generateKnowledgeKey } from './engine/BiteIntelligence';
+import { knowledgeBase } from './engine/BiteKnowledgeBase';
+import { detectOcclusalVertices } from './engine/OcclusionSolver';
+
+type ScreenState = 'UPLOAD' | 'VIEWER';
+type AppState = 'IDLE' | 'POSITIONING' | 'ORIENTING' | 'PAINTING' | 'PRE_ALIGN' | 'SOLVING' | 'DONE';
+
+function App() {
+  const [screen, setScreen] = useState<ScreenState>('UPLOAD');
+  const [appState, setAppState] = useState<AppState>('IDLE');
+  const [stls, setStls] = useState<string[]>([]);
+  const [caseName, setCaseName] = useState('Example_1');
+  const [jawOpen, setJawOpen] = useState(0);
+  const [showHeatmap, setShowHeatmap] = useState(true);
+  const [isSplitView, setIsSplitView] = useState(false);
+  const [isCompareMode, setIsCompareMode] = useState(false);
+
+  // Positioning Mode (Translation/Rotation toggle)
+  const [transformMode, setTransformMode] = useState<'translate' | 'rotate'>('translate');
+
+  // Upper jaw transform (set by user in POSITIONING step)
+  const [upperTransform, setUpperTransform] = useState<{
+    position: [number, number, number];
+    rotation: [number, number, number];
+  } | undefined>(undefined);
+
+  const viewerRef = useRef<DentalViewerRef>(null);
+
+  // Solver state
+  const [occlusionResult, setOcclusionResult] = useState<OcclusionResult | null>(null);
+  const [occlusionMatrix, setOcclusionMatrix] = useState<number[] | null>(null);
+  const [solverProgress, setSolverProgress] = useState(0);
+  const [solverStatus, setSolverStatus] = useState('');
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [isMemoryMatch, setIsMemoryMatch] = useState(false);
+
+  // Store raw STL files for solver access
+  const stlFilesRef = useRef<{ upper: File | null; lower: File | null }>({ upper: null, lower: null });
+
+  // ─── Navigate to Viewer ───────────────────────────────────────────────────
+  const navigateToViewer = useCallback(async (upperFile: File | null, lowerFile: File | null, title: string) => {
+    const newUrls: string[] = [];
+    if (upperFile) newUrls.push(URL.createObjectURL(upperFile));
+    if (lowerFile) newUrls.push(URL.createObjectURL(lowerFile));
+
+    stlFilesRef.current = { upper: upperFile, lower: lowerFile };
+
+    setStls(newUrls);
+    if (title) setCaseName(title);
+    setOcclusionMatrix(null);
+    setScreen('VIEWER');
+    setAppState('IDLE');
+    setJawOpen(0);
+    setUpperTransform(undefined);
+  }, []);
+
+  // ─── UPPER JAW POSITIONING TOOL ───────────────────────────────────────────
+  const togglePositioningMode = () => {
+    if (appState === 'POSITIONING') {
+      setAppState('IDLE');
+    } else {
+      setAppState('POSITIONING');
+      setTransformMode('translate'); // default to translate
+      setOcclusionResult(null); // Clear previous solves if adjusting
+      setJawOpen(0);
+    }
+  };
+
+  const toggleOrientingMode = () => {
+    if (appState === 'ORIENTING') {
+      setAppState('IDLE');
+    } else {
+      setAppState('ORIENTING');
+      setTransformMode('rotate'); // default to rotation
+      setOcclusionResult(null);
+      setOcclusionMatrix(null);
+      setJawOpen(0);
+    }
+  };
+
+  const acceptPosition = () => {
+    setAppState('IDLE'); // Lock position and return to idle
+  };
+
+  const acceptOrientation = () => {
+    if (viewerRef.current) {
+      viewerRef.current.bakeOrientation();
+    }
+    setAppState('IDLE');
+  };
+
+  const handleUpperTransformChange = useCallback((pos: THREE.Vector3, rot: THREE.Euler) => {
+    setUpperTransform({
+      position: [pos.x, pos.y, pos.z],
+      rotation: [rot.x, rot.y, rot.z],
+    });
+  }, []);
+
+  // ─── Painting / Trimming State ───────────────────────────────────────────
+  // Masks are now managed internally in the STLModel WebGL buffer for 60FPS fluid painting.
+  const [brushSize, setBrushSize] = useState(5);
+
+  const runClipping = useCallback(async () => {
+    setSolverStatus('Recortando Malla...');
+
+    const clipJaw = async (isUpper: boolean) => {
+      const geoms = viewerRef.current?.getGeometries();
+      const geom = isUpper ? geoms?.upper : geoms?.lower;
+      if (!geom) return false;
+
+      const paintedAttr = geom.attributes.paintedFlag;
+      if (!paintedAttr) return false;
+
+      const maskArray = paintedAttr.array as Float32Array;
+      const mask = new Uint8Array(maskArray.length);
+      let hasPainted = false;
+      for (let i = 0; i < maskArray.length; i++) {
+        if (maskArray[i] > 0.5) {
+          mask[i] = 1;
+          hasPainted = true;
+        }
+      }
+
+      if (!hasPainted) return false;
+
+      const positions = geom.attributes.position.array as Float32Array;
+      const indices = geom.index ? (geom.index.array as Uint32Array) : new Uint32Array(positions.length / 3).map((_, i) => i);
+
+      const MeshWorker = (await import('./engine/meshWorker?worker')).default;
+      const meshWorker = new MeshWorker();
+
+      const result = await new Promise<{ positions: Float32Array, indices: Uint32Array }>((resolve, reject) => {
+        meshWorker.onmessage = (e) => {
+          const { type, positions: resPos, indices: resInd, error } = e.data;
+          if (type === 'completed') resolve({ positions: resPos, indices: resInd });
+          else if (type === 'error') reject(new Error(error));
+        };
+        meshWorker.onerror = reject;
+
+        meshWorker.postMessage({
+          type: 'CLIP',
+          positions,
+          indices,
+          paintedMask: mask
+        });
+      });
+
+      const vertexCount = result.positions.length / 3;
+      geom.setAttribute('position', new THREE.BufferAttribute(result.positions, 3));
+      geom.setIndex(new THREE.BufferAttribute(result.indices, 1));
+
+      // Re-initialize attribute buffers for the new vertex count
+      geom.setAttribute('paintedFlag', new THREE.BufferAttribute(new Float32Array(vertexCount), 1));
+      geom.setAttribute('occlusalFlag', new THREE.BufferAttribute(new Float32Array(vertexCount), 1));
+      geom.setAttribute('contactDistance', new THREE.BufferAttribute(new Float32Array(vertexCount).fill(999.0), 1));
+
+      geom.computeVertexNormals();
+      geom.attributes.position.needsUpdate = true;
+      if (geom.index) geom.index.needsUpdate = true;
+
+      // Rebuild the Raycasting BVH tree because the mesh topology changed drastically
+      // @ts-ignore
+      if (geom.boundsTree && geom.disposeBoundsTree) geom.disposeBoundsTree();
+      // @ts-ignore
+      if (geom.computeBoundsTree) geom.computeBoundsTree();
+
+      return true;
+    };
+
+    try {
+      await clipJaw(true);
+      await clipJaw(false);
+    } catch (e) {
+      console.error('Clipping error:', e);
+      alert('Error al recortar la malla.');
+    } finally {
+      setSolverStatus('');
+    }
+  }, [viewerRef]);
+
+  // ─── WORKFLOW: Start Generating Occlusion ─────────────────────────────────
+  const runMICSolver = useCallback(async () => {
+    const geoms = viewerRef.current?.getGeometries();
+    if (!geoms) {
+      return;
+    }
+
+    setAppState('SOLVING');
+    setSolverProgress(0);
+    setSolverStatus('Cargando geometrías...');
+    setOcclusionMatrix(null);
+    setOcclusionResult(null);
+
+    try {
+      const upperGeom = geoms.upper.clone();
+      const lowerGeom = geoms.lower.clone();
+
+      if (upperTransform) {
+        const matrix = new THREE.Matrix4().compose(
+          new THREE.Vector3(...upperTransform.position),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(...upperTransform.rotation)),
+          new THREE.Vector3(1, 1, 1)
+        );
+        upperGeom.applyMatrix4(matrix);
+      }
+
+      setSolverStatus('Comprobando memoria de IA...');
+      
+      const upperCenterForFP = new THREE.Vector3();
+      const lowerCenterForFP = new THREE.Vector3();
+      upperGeom.computeBoundingBox();
+      lowerGeom.computeBoundingBox();
+      upperGeom.boundingBox!.getCenter(upperCenterForFP);
+      lowerGeom.boundingBox!.getCenter(lowerCenterForFP);
+      const facingDirFP = new THREE.Vector3().subVectors(upperCenterForFP, lowerCenterForFP).normalize();
+      
+      let cached = null;
+      try {
+          const upperMask = detectOcclusalVertices(upperGeom, facingDirFP.clone().multiplyScalar(-1));
+          const lowerMask = detectOcclusalVertices(lowerGeom, facingDirFP);
+          
+          const upperFP = generateArchFingerprint(upperGeom, upperMask);
+          const lowerFP = generateArchFingerprint(lowerGeom, lowerMask);
+          const key = generateKnowledgeKey(upperFP, lowerFP);
+          
+          cached = await knowledgeBase.getOcclusion(key);
+      } catch (kbError) {
+          console.warn('⚠️ KB Lookup failed, falling back to full solve:', kbError);
+      }
+      
+      if (cached) {
+          console.log('🧠 IA: Coincidencia encontrada en memoria. Usando solución previa.');
+          setIsMemoryMatch(true);
+          setSolverStatus('Oclusión cargada desde memoria IA');
+          
+          // Reconstruct result from cache
+          const cachedResult: OcclusionResult = {
+              transformMatrix: cached.solution.transformMatrix,
+              minimumDistance: 0, // Will be recalculated or used as is
+              totalContacts: 0,
+              contactsAnterior: 0,
+              contactsPostLeft: 0,
+              contactsPostRight: 0,
+              balanceScore: 0,
+              solveTimeMs: 0,
+              iterations: 0,
+              occlusionOffset: new THREE.Vector3(cached.solution.occlusionOffset.x, cached.solution.occlusionOffset.y, cached.solution.occlusionOffset.z),
+              occlusionRotation: new THREE.Euler(cached.solution.occlusionRotation.x, cached.solution.occlusionRotation.y, cached.solution.occlusionRotation.z, cached.solution.occlusionRotation.order as any),
+              contactPoints: [],
+              contactDistances: []
+          };
+          
+          setOcclusionResult(cachedResult);
+          setOcclusionMatrix(cachedResult.transformMatrix);
+          setAppState('DONE');
+          
+          // We still want to update heatmaps for visual feedback
+          // This would require a quick heatmap-only run or storing heatmap data (heavy)
+          // For now, let's just show the result.
+          return;
+      }
+      
+      setIsMemoryMatch(false);
+      setSolverStatus('Transfiriendo geometría (0% CPU JS)...');
+
+      const upperPos = upperGeom.attributes.position.array as Float32Array;
+      const upperNorm = upperGeom.attributes.normal?.array as Float32Array | undefined;
+      const lowerPos = lowerGeom.attributes.position.array as Float32Array;
+      const lowerNorm = lowerGeom.attributes.normal?.array as Float32Array | undefined;
+
+      const result = await new Promise<OcclusionResult>((resolve, reject) => {
+        const worker = new OcclusionWorker();
+
+        worker.onmessage = (e) => {
+          const { type, progress, status, result, error, upperHeatmap, lowerHeatmap } = e.data;
+          if (type === 'progress') {
+            setSolverProgress(progress);
+            setSolverStatus(status);
+          } else if (type === 'completed') {
+            if (geoms?.upper && upperHeatmap && geoms?.lower && lowerHeatmap) {
+              viewerRef.current?.updateHeatmaps(upperHeatmap, lowerHeatmap);
+            }
+            worker.terminate();
+            resolve(result);
+          } else if (type === 'error') {
+            worker.terminate();
+            reject(new Error(error));
+          }
+        };
+
+        worker.onerror = (error) => {
+          worker.terminate();
+          reject(error);
+        };
+
+        worker.postMessage({
+          upperPositions: upperPos,
+          upperNormals: upperNorm,
+          lowerPositions: lowerPos,
+          lowerNormals: lowerNorm
+        });
+      });
+
+      setOcclusionResult(result);
+      setOcclusionMatrix(result.transformMatrix);
+      setAppState('DONE');
+      // Modal removed from here as per user request
+
+      console.log('✅ MIC solved via Web Worker:', {
+        time: `${result.solveTimeMs.toFixed(0)}ms`,
+        distance: `${result.minimumDistance.toFixed(4)}mm`,
+        contacts: result.totalContacts,
+        balance: `${(result.balanceScore * 100).toFixed(0)}%`,
+      });
+
+    } catch (error) {
+      console.error('MIC solver Web Worker error:', error);
+      setSolverStatus('Error en el solver');
+      setAppState('IDLE');
+      alert('Se produjo un error al calcular la oclusión de forma segura.');
+    }
+  }, [appState, upperTransform]);
+
+  // ─── STL Export ───────────────────────────────────────────────────────────
+  // Actual download logic split into a separate function
+  const triggerDownloadSTL = useCallback(async () => {
+    const geoms = viewerRef.current?.getGeometries();
+    if (!geoms || !occlusionResult || !occlusionMatrix) return;
+
+    try {
+      const exporter = new STLExporter();
+
+      const upperGeom = geoms.upper.clone();
+      const lowerGeom = geoms.lower.clone();
+
+      // Apply occlusion matrix to upper jaw
+      // The viewer mathematically does: upperTransformMatrix pre-multiplied by inverse(occlusionMatrix)
+      const baseMatrix = new THREE.Matrix4().compose(
+        new THREE.Vector3(...(upperTransform ? upperTransform.position : [0, 0, 0])),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(...(upperTransform ? upperTransform.rotation : [0, 0, 0]))),
+        new THREE.Vector3(1, 1, 1)
+      );
+
+      const occMat = new THREE.Matrix4().fromArray(occlusionMatrix).invert();
+      baseMatrix.premultiply(occMat);
+
+      upperGeom.applyMatrix4(baseMatrix);
+      upperGeom.attributes.position.needsUpdate = true;
+
+      const dummyMat = new THREE.MeshBasicMaterial();
+
+      // Download upper
+      const upperSTL = exporter.parse(new THREE.Mesh(upperGeom, dummyMat), { binary: true });
+      const upperLink = document.createElement('a');
+      upperLink.href = URL.createObjectURL(new Blob([upperSTL], { type: 'application/octet-stream' }));
+      upperLink.download = `${caseName}_upper_occlusion.stl`;
+      upperLink.click();
+
+      // Download lower
+      const lowerSTL = exporter.parse(new THREE.Mesh(lowerGeom, dummyMat), { binary: true });
+      const lowerLink = document.createElement('a');
+      lowerLink.href = URL.createObjectURL(new Blob([lowerSTL], { type: 'application/octet-stream' }));
+      lowerLink.download = `${caseName}_lower_occlusion.stl`;
+      lowerLink.click();
+
+      // Download combined
+      const combinedGroup = new THREE.Group();
+      combinedGroup.add(new THREE.Mesh(upperGeom, dummyMat));
+      combinedGroup.add(new THREE.Mesh(lowerGeom, dummyMat));
+      const combinedSTL = exporter.parse(combinedGroup, { binary: true });
+      const combinedLink = document.createElement('a');
+      combinedLink.href = URL.createObjectURL(new Blob([combinedSTL], { type: 'application/octet-stream' }));
+      combinedLink.download = `${caseName}_occlusion_combined.stl`;
+      combinedLink.click();
+
+      console.log('✅ STLs exported');
+    } catch (error) {
+      console.error('STL export error:', error);
+      alert('Error al exportar STL.');
+    }
+  }, [occlusionResult, occlusionMatrix, caseName, upperTransform]);
+
+  const saveOcclusionSTL = useCallback(async () => {
+    if (!occlusionResult || !occlusionMatrix) {
+      alert('No hay oclusión generada para guardar.');
+      return;
+    }
+    
+    // Show feedback modal first as requested
+    setShowFeedbackModal(true);
+  }, [occlusionResult, occlusionMatrix]);
+
+  const handleOcclusionConfirm = useCallback(async () => {
+    if (!occlusionResult || !viewerRef.current) return;
+
+    try {
+      const geoms = viewerRef.current.getGeometries();
+      if (!geoms) return;
+
+      const upperCenter = new THREE.Vector3();
+      const lowerCenter = new THREE.Vector3();
+      geoms.upper.computeBoundingBox();
+      geoms.lower.computeBoundingBox();
+      geoms.upper.boundingBox!.getCenter(upperCenter);
+      geoms.lower.boundingBox!.getCenter(lowerCenter);
+      const facingDir = new THREE.Vector3().subVectors(upperCenter, lowerCenter).normalize();
+
+      const upperMask = detectOcclusalVertices(geoms.upper, facingDir.clone().multiplyScalar(-1));
+      const lowerMask = detectOcclusalVertices(geoms.lower, facingDir);
+
+      const upperFP = generateArchFingerprint(geoms.upper, upperMask);
+      const lowerFP = generateArchFingerprint(geoms.lower, lowerMask);
+      const key = generateKnowledgeKey(upperFP, lowerFP);
+
+      await knowledgeBase.saveOcclusion({
+        id: key,
+        upperFingerprint: upperFP,
+        lowerFingerprint: lowerFP,
+        solution: {
+          transformMatrix: occlusionResult.transformMatrix,
+          occlusionOffset: { x: occlusionResult.occlusionOffset.x, y: occlusionResult.occlusionOffset.y, z: occlusionResult.occlusionOffset.z },
+          occlusionRotation: { 
+            x: occlusionResult.occlusionRotation.x, 
+            y: occlusionResult.occlusionRotation.y, 
+            z: occlusionResult.occlusionRotation.z, 
+            order: occlusionResult.occlusionRotation.order 
+          },
+        },
+        metadata: {
+          timestamp: Date.now(),
+          verified: true,
+          solveTimeMs: occlusionResult.solveTimeMs
+        }
+      });
+
+      console.log('🧠 Knowledge Base updated for key:', key);
+      setShowFeedbackModal(false);
+      
+      // After confirmation, proceed with the actual download
+      triggerDownloadSTL();
+    } catch (e) {
+      console.error('Error saving to Knowledge Base:', e);
+      setShowFeedbackModal(false);
+      // Fallback: download anyway even if KB save fails?
+      triggerDownloadSTL();
+    }
+  }, [occlusionResult, triggerDownloadSTL]);
+
+
+
+
+
+
+  if (screen === 'UPLOAD') {
+    return <UploadScreen onGenerate={navigateToViewer} />;
+  }
+
+  const isInWorkflow = appState === 'SOLVING';
+
+  return (
+    <div className="app-layout">
+      <aside className="left-sidebar">
+        <div className="logo-pin"></div>
+        <div className={`icon-btn ${showHeatmap ? 'active' : ''}`} onClick={() => setShowHeatmap(!showHeatmap)} title="Alternar Mapa">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"></path>
+          </svg>
+        </div>
+
+
+        <div className="spacer"></div>
+        <div className="icon-btn" onClick={() => { setStls([]); setScreen('UPLOAD'); }}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+            <polyline points="9 22 9 12 15 12 15 22"></polyline>
+          </svg>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        <header className="top-header">
+          <div className="search-pill" style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 12px' }}>
+            <span style={{ fontWeight: '600' }}>{caseName}</span>
+          </div>
+          <div className="top-right" style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            {appState === 'PAINTING' && (
+              <span style={{ color: '#22c55e', fontSize: '0.8rem', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                🖌️ Modo Pintura Activo
+              </span>
+            )}
+            {appState === 'POSITIONING' && (
+              <span style={{ color: 'var(--accent-pink)', fontSize: '0.8rem', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                Posicionamiento Manual (Sup)
+              </span>
+            )}
+            {appState === 'ORIENTING' && (
+              <span style={{ color: 'var(--accent-pink)', fontSize: '0.8rem', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                Orientación Global
+              </span>
+            )}
+            {isMemoryMatch && (
+              <span style={{ color: '#4ade80', fontSize: '0.8rem', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                🧠 Memoria IA Activa
+              </span>
+            )}
+            <span style={{ color: 'var(--accent-pink)', fontSize: '0.8rem', fontWeight: 'bold' }}>iBiteSmile AI</span>
+          </div>
+        </header>
+
+        <div className="canvas-wrapper">
+          <DentalAppViewer
+            ref={viewerRef}
+            stls={stls}
+            jawOpen={jawOpen}
+            appState={appState}
+            occlusionMatrix={occlusionMatrix}
+            isSplitView={isSplitView}
+            upperTransform={upperTransform}
+            onUpperTransformChange={handleUpperTransformChange}
+            brushSize={brushSize}
+            transformMode={transformMode}
+            isCompareMode={isCompareMode}
+          />
+
+
+
+          {/* Solving Indication Overlay */}
+          {appState === 'SOLVING' && (
+            <div style={{
+              position: 'absolute', top: 20, left: '50%', transform: 'translateX(-50%)',
+              background: 'var(--bg-panel)', padding: '16px 24px', borderRadius: '8px',
+              boxShadow: '0 4px 12px rgba(0,0,0,0.5)', zIndex: 100, color: 'white',
+              display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px'
+            }}>
+              <div className="spinner" style={{ width: 24, height: 24, borderTopColor: 'var(--accent-pink)', borderRightColor: 'var(--accent-pink)', borderRadius: '50%', border: '3px solid rgba(255,255,255,0.1)', animation: 'spin 1s linear infinite' }}></div>
+              <h3 style={{ margin: 0, fontSize: '1.1rem' }}>Buscando Oclusión Ideal...</h3>
+              <div style={{ width: '100%', height: 4, background: '#333', borderRadius: 2, overflow: 'hidden' }}>
+                <div style={{ height: '100%', width: `${solverProgress * 100}%`, background: 'var(--accent-pink)', transition: 'width 0.2s' }}></div>
+              </div>
+              <span style={{ fontSize: '0.9rem', color: '#aaa' }}>{solverStatus}</span>
+            </div>
+          )}
+
+          {/* Results Overlay */}
+          {appState === 'DONE' && occlusionResult && (
+            <ProcessingOverlay
+              rmse={occlusionResult.minimumDistance.toFixed(3)}
+              contactPoints={occlusionResult.totalContacts}
+              balanceScore={occlusionResult.balanceScore}
+              solveTime={occlusionResult.solveTimeMs}
+            />
+          )}
+
+          {/* Heatmap Legend */}
+          {appState === 'DONE' && showHeatmap && <HeatmapLegend />}
+
+          {stls.length === 0 && (
+            <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', textAlign: 'center', pointerEvents: 'none' }}>
+              <h2 style={{ color: 'var(--text-muted)' }}>No Models Loaded</h2>
+            </div>
+          )}
+        </div>
+
+        <div className="right-tools">
+          <div className={`tool-action ${appState === 'POSITIONING' ? 'active' : ''}`} onClick={togglePositioningMode}>
+            <div className="tool-icon" style={appState === 'POSITIONING' ? { borderColor: 'var(--accent-pink)', color: 'var(--accent-pink)' } : {}}></div>
+            Posicionar
+          </div>
+          <div className={`tool-action ${appState === 'ORIENTING' ? 'active' : ''}`} onClick={toggleOrientingMode}>
+            <div className="tool-icon" style={appState === 'ORIENTING' ? { borderColor: 'var(--accent-pink)', color: 'var(--accent-pink)' } : {}}></div>
+            Orientar
+          </div>
+          <div
+            className={`tool-action ${isCompareMode ? 'active' : ''}`}
+            onClick={() => {
+              if (appState === 'DONE') {
+                setIsCompareMode(!isCompareMode);
+              } else {
+                alert('Primero genera la oclusión para poder comparar.');
+              }
+            }}
+            style={{ opacity: appState === 'DONE' ? 1 : 0.5, cursor: appState === 'DONE' ? 'pointer' : 'not-allowed' }}
+          >
+            <div className="tool-icon" style={isCompareMode ? { borderColor: 'var(--accent-pink)' } : {}}></div>
+            Comparar
+          </div>
+          <div className={`tool-action ${isSplitView ? 'active' : ''}`} onClick={() => setIsSplitView(!isSplitView)}>
+            <div className="tool-icon" style={isSplitView ? { borderColor: 'var(--accent-pink)' } : {}}></div>
+            Split
+          </div>
+          <div className="tool-action active" onClick={appState === 'IDLE' ? runMICSolver : undefined}>
+            <div className="tool-icon" style={{ borderColor: 'var(--accent-pink)' }}></div>
+            Occlusion
+          </div>
+          <div className={`tool-action ${appState === 'PAINTING' ? 'active' : ''}`} onClick={() => setAppState(appState === 'PAINTING' ? 'IDLE' : 'PAINTING')}>
+            <div className="tool-icon" style={appState === 'PAINTING' ? { borderColor: 'var(--accent-pink)' } : {}}></div>
+            Recortar
+          </div>
+        </div>
+
+        <div className="bottom-controls">
+          <div className="playback-panel">
+            <div className="slider-container" style={{ width: '100%', maxWidth: '400px' }}>
+              <span className="slider-label">Apertura Manual</span>
+              <div style={{ position: 'relative', flexGrow: 1, display: 'flex', alignItems: 'center' }}>
+                <div className="slider-track-fill" style={{ width: `${jawOpen}%` }}></div>
+                <input
+                  type="range"
+                  className="custom-slider"
+                  min="0"
+                  max="100"
+                  value={jawOpen}
+                  onChange={(e) => setJawOpen(Number(e.target.value))}
+                  disabled={isInWorkflow || appState === 'POSITIONING' || appState === 'ORIENTING'}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="action-buttons">
+            {appState === 'PAINTING' ? (
+              <div style={{ display: 'flex', gap: '8px', marginRight: '16px' }}>
+                <span className="slider-label" style={{ minWidth: 'auto', alignSelf: 'center', marginRight: '8px' }}>Pincel: {brushSize}</span>
+                <input
+                  type="range"
+                  min="1"
+                  max="20"
+                  value={brushSize}
+                  onChange={(e) => setBrushSize(Number(e.target.value))}
+                  style={{ width: '100px', alignSelf: 'center', marginRight: '16px' }}
+                />
+                <button className="btn-accent" onClick={runClipping}>
+                  Recortar
+                </button>
+                <button className="btn-secondary" onClick={() => setAppState('IDLE')}>
+                  Aceptar
+                </button>
+              </div>
+            ) : (appState === 'POSITIONING' || appState === 'ORIENTING') ? (
+              <div style={{ display: 'flex', gap: '8px', marginRight: '16px' }}>
+                {appState === 'POSITIONING' && (
+                  <button
+                    className="btn-accent"
+                    style={{ padding: '0 40px', fontSize: '1.1rem' }}
+                    onClick={acceptPosition}
+                  >
+                    Aceptar Posición
+                  </button>
+                )}
+                {appState === 'ORIENTING' && (
+                  <button
+                    className="btn-accent"
+                    style={{ padding: '0 40px', fontSize: '1.1rem', background: 'var(--accent-pink)', borderColor: 'var(--accent-pink)' }}
+                    onClick={acceptOrientation}
+                  >
+                    Aceptar Orientación
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <button className="btn-secondary" onClick={() => { setStls([]); setScreen('UPLOAD'); }}>
+                  Nuevo Caso
+                </button>
+                <button
+                  className="btn-accent"
+                  style={{ padding: '0 40px', fontSize: '1.1rem' }}
+                  onClick={runMICSolver}
+                  disabled={appState === 'SOLVING' || stls.length < 2}
+                >
+                  Generar Oclusión
+                </button>
+                <button
+                  className="btn-accent"
+                  onClick={saveOcclusionSTL}
+                  disabled={appState !== 'DONE' || !occlusionResult}
+                  style={{ opacity: appState === 'DONE' ? 1 : 0.5 }}
+                >
+                  Guardar STL
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </main>
+
+      <OcclusionFeedbackModal
+        visible={showFeedbackModal}
+        onConfirm={handleOcclusionConfirm}
+        onReject={() => setShowFeedbackModal(false)}
+      />
+    </div>
+  );
+}
+
+export default App;

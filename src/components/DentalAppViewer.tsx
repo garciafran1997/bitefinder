@@ -1,0 +1,418 @@
+import { Suspense, useEffect, useMemo, useRef, forwardRef, useImperativeHandle, useState } from 'react';
+import { Canvas, useLoader, useThree } from '@react-three/fiber';
+import { OrbitControls, Environment, Html, TransformControls as DreiTransformControls } from '@react-three/drei';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import * as THREE from 'three';
+import STLModel from './STLModel';
+
+type AppState = 'IDLE' | 'POSITIONING' | 'ORIENTING' | 'PAINTING' | 'PRE_ALIGN' | 'SOLVING' | 'DONE';
+
+export interface DentalViewerRef {
+    bakeOrientation: () => void;
+    getGeometries: () => { upper: THREE.BufferGeometry; lower: THREE.BufferGeometry } | null;
+    updateHeatmaps: (upper: Float32Array, lower: Float32Array) => void;
+}
+
+interface DentalViewer3DProps {
+    stls: string[];
+    jawOpen: number;
+    appState: AppState;
+    paintedMaskLower?: Uint8Array | null;
+    brushSize?: number;
+    transformMode?: 'translate' | 'rotate';
+    occlusionMatrix?: number[] | null;
+    isSplitView?: boolean;
+    upperTransform?: { position: [number, number, number]; rotation: [number, number, number] };
+    onUpperTransformChange?: (pos: THREE.Vector3, rot: THREE.Euler) => void;
+    isCompareMode?: boolean;
+    printableGeoms?: { upper: THREE.BufferGeometry | null, lower: THREE.BufferGeometry | null };
+    showPrintable?: boolean;
+}
+
+function CameraHandler({ isSplitView }: { isSplitView: boolean }) {
+    const { camera, controls } = useThree();
+
+    useEffect(() => {
+        if (isSplitView) {
+            camera.position.set(0, 150, 0);
+            camera.up.set(0, 0, -1);
+            camera.lookAt(0, 0, 0);
+            if (controls) (controls as any).update();
+        } else {
+            // Vestibular (buccal) view: front-facing, Z-forward
+            camera.position.set(0, 0, 180);
+            camera.up.set(0, 1, 0);
+            camera.lookAt(0, 0, 0);
+            if (controls) (controls as any).update();
+        }
+    }, [isSplitView, camera, controls]);
+
+    return null;
+}
+
+/**
+ * UpperJawWithTransform - Wraps upper jaw in TransformControls when in POSITIONING state
+ */
+function UpperJawWithTransform({
+    geometry,
+    position,
+    rotation,
+    appState,
+    onTransformChange,
+    stlUrl,
+    transformMode,
+    brushSize,
+}: {
+    geometry: THREE.BufferGeometry;
+    position: [number, number, number];
+    rotation: [number, number, number];
+    appState: AppState;
+    brushSize?: number;
+    onTransformChange?: (pos: THREE.Vector3, rot: THREE.Euler) => void;
+    stlUrl: string;
+    transformMode?: 'translate' | 'rotate';
+}) {
+    const groupRef = useRef<THREE.Group>(null);
+    const controlsRef = useRef<any>(null);
+
+    // Report transform changes ONLY when dragging ends
+    useEffect(() => {
+        if (!controlsRef.current || !onTransformChange) return;
+        const controls = controlsRef.current;
+
+        const handleDragChange = (event: any) => {
+            // event.value is true when dragging starts, false when it ends
+            if (!event.value && groupRef.current) {
+                // Ensure state saves immediately upon releasing mouse
+                onTransformChange(
+                    groupRef.current.position.clone(),
+                    groupRef.current.rotation.clone()
+                );
+            }
+        };
+
+        controls.addEventListener('dragging-changed', handleDragChange);
+        return () => controls.removeEventListener('dragging-changed', handleDragChange);
+    }, [onTransformChange, appState]);
+
+    return (
+        <>
+            <group ref={groupRef} position={position} rotation={rotation}>
+                <STLModel
+                    key={stlUrl}
+                    geometry={geometry}
+                    position={[0, 0, 0]}
+                    rotation={[0, 0, 0]}
+                    appState={appState}
+                    isUpperJaw={true}
+                    brushSize={brushSize}
+                />
+            </group>
+
+            {appState === 'POSITIONING' && (
+                <DreiTransformControls
+                    ref={controlsRef}
+                    object={groupRef as any}
+                    mode={transformMode || 'translate'}
+                    size={0.8}
+                />
+            )}
+        </>
+    );
+}
+
+
+const LoadedModels = forwardRef<DentalViewerRef, {
+    stls: string[];
+    jawOpen: number;
+    appState: AppState;
+    occlusionMatrix?: number[] | null;
+    isSplitView?: boolean;
+    upperTransform?: { position: [number, number, number]; rotation: [number, number, number] };
+    onUpperTransformChange?: (pos: THREE.Vector3, rot: THREE.Euler) => void;
+    brushSize?: number;
+    transformMode?: 'translate' | 'rotate';
+    isCompareMode?: boolean;
+}>(({
+    stls,
+    jawOpen,
+    appState,
+    occlusionMatrix = null,
+    isSplitView = false,
+    upperTransform,
+    onUpperTransformChange,
+    brushSize = 5,
+    transformMode,
+    isCompareMode = false,
+}, ref) => {
+    const geometries = useLoader(STLLoader, stls);
+    const [refreshKey, setRefreshKey] = useState(0);
+    const orientGroupRef = useRef<THREE.Group>(null);
+
+    // Compute centering offset once based on initial geometries
+    const groupOffset = useMemo(() => {
+        const box = new THREE.Box3();
+        for (const geom of geometries) {
+            geom.computeBoundingBox();
+            if (geom.boundingBox) {
+                box.union(geom.boundingBox);
+            }
+        }
+        const center = new THREE.Vector3();
+        box.getCenter(center);
+        return [-center.x, -center.y, -center.z] as [number, number, number];
+    }, [geometries, refreshKey]);
+
+    useImperativeHandle(ref, () => ({
+        bakeOrientation: () => {
+            if (!orientGroupRef.current) return;
+
+            // The user-adjusted orientation matrix
+            const orientMatrix = orientGroupRef.current.matrix.clone();
+
+            // The centering matrix that aligns the original STL to [0,0,0]
+            const centerMatrix = new THREE.Matrix4().makeTranslation(groupOffset[0], groupOffset[1], groupOffset[2]);
+
+            // The true combined transform
+            const finalMatrix = new THREE.Matrix4().multiplyMatrices(orientMatrix, centerMatrix);
+
+            geometries.forEach(geom => {
+                geom.applyMatrix4(finalMatrix);
+                geom.computeBoundingBox();
+                geom.computeVertexNormals();
+
+                // Rebuild the raycasting BVH tree since the vertices have permanently moved
+                // @ts-ignore
+                if (geom.boundsTree && geom.disposeBoundsTree) {
+                    // @ts-ignore
+                    geom.disposeBoundsTree();
+                }
+                // @ts-ignore
+                if (geom.computeBoundsTree) {
+                    // @ts-ignore
+                    geom.computeBoundsTree();
+                }
+            });
+
+            // Reset orient group completely
+            orientGroupRef.current.position.set(0, 0, 0);
+            orientGroupRef.current.rotation.set(0, 0, 0);
+            orientGroupRef.current.scale.set(1, 1, 1);
+            orientGroupRef.current.updateMatrix();
+
+            // Trigger recomputation of the centering box
+            setRefreshKey(prev => prev + 1);
+        },
+        getGeometries: () => {
+            if (geometries.length < 2) return null;
+
+            const upper = geometries[0].clone();
+            const lower = geometries[1].clone();
+
+            if (orientGroupRef.current) {
+                // Ensure the world matrix is up-to-date before cloning orientation
+                orientGroupRef.current.updateMatrixWorld(true);
+
+                // Apply the current orientation to the clones
+                const orientMatrix = orientGroupRef.current.matrix.clone();
+                const centerMatrix = new THREE.Matrix4().makeTranslation(groupOffset[0], groupOffset[1], groupOffset[2]);
+                const combined = new THREE.Matrix4().multiplyMatrices(orientMatrix, centerMatrix);
+
+                upper.applyMatrix4(combined);
+                lower.applyMatrix4(combined);
+            }
+
+            return { upper, lower };
+        },
+        updateHeatmaps: (upperDist: Float32Array, lowerDist: Float32Array) => {
+            if (geometries.length < 2) return;
+
+            const upper = geometries[0];
+            const lower = geometries[1];
+
+            upper.setAttribute('contactDistance', new THREE.BufferAttribute(upperDist, 1));
+            upper.attributes.contactDistance.needsUpdate = true;
+
+            lower.setAttribute('contactDistance', new THREE.BufferAttribute(lowerDist, 1));
+            lower.attributes.contactDistance.needsUpdate = true;
+        }
+    }), [geometries, groupOffset]);
+
+    return (
+        <>
+            <group ref={orientGroupRef}>
+                <group position={groupOffset}>
+                    {geometries.map((geometry, i) => {
+                        const isLower = i === 1;
+                        const jawMargin = jawOpen * 0.2;
+
+                        let position: [number, number, number] = [0, 0, 0];
+                        let rotation: [number, number, number] = [0, 0, 0];
+
+                        if (isSplitView) {
+                            if (isLower) {
+                                position = [35, 0, 0];
+                                rotation = [0, 0, 0];
+                            } else {
+                                position = [-35, 0, 0];
+                                rotation = [Math.PI, 0, 0];
+                            }
+                        } else {
+                            if (isLower) {
+                                position = [0, -jawMargin, 0];
+                                rotation = [0, 0, 0];
+                            } else {
+                                // Base transform for upper jaw (manual positioning)
+                                const baseMatrix = new THREE.Matrix4().compose(
+                                    new THREE.Vector3(...(upperTransform ? upperTransform.position : [0, 0, 0])),
+                                    new THREE.Quaternion().setFromEuler(new THREE.Euler(...(upperTransform ? upperTransform.rotation : [0, 0, 0]))),
+                                    new THREE.Vector3(1, 1, 1)
+                                );
+
+                                // When MIC solver finishes, apply the INVERSE of the solver's lower jaw transform
+                                // IF NOT IN COMPARE MODE (Compare mode shows the "Before" state)
+                                if (appState === 'DONE' && occlusionMatrix && !isCompareMode) {
+                                    const occMat = new THREE.Matrix4().fromArray(occlusionMatrix).invert();
+                                    baseMatrix.premultiply(occMat);
+                                }
+
+                                const pos = new THREE.Vector3();
+                                const quat = new THREE.Quaternion();
+                                const scale = new THREE.Vector3();
+                                baseMatrix.decompose(pos, quat, scale);
+                                const euler = new THREE.Euler().setFromQuaternion(quat);
+
+                                position = [pos.x, pos.y, pos.z];
+                                rotation = [euler.x, euler.y, euler.z];
+                            }
+                        }
+
+                        if (!isLower) {
+                            // Upper jaw with optional TransformControls
+                            return (
+                                <UpperJawWithTransform
+                                    key={stls[i]}
+                                    geometry={geometry}
+                                    position={position}
+                                    rotation={rotation}
+                                    appState={appState}
+                                    brushSize={brushSize}
+                                    onTransformChange={onUpperTransformChange}
+                                    stlUrl={stls[i]}
+                                    transformMode={transformMode}
+                                />
+                            );
+                        }
+
+                        return (
+                            <STLModel
+                                key={stls[i]}
+                                geometry={geometry}
+                                position={position}
+                                rotation={rotation}
+                                appState={appState}
+                                isUpperJaw={false}
+                                brushSize={brushSize}
+                            />
+                        );
+                    })}
+                </group>
+
+            </group>
+
+            {appState === 'ORIENTING' && (
+                <DreiTransformControls
+                    key="orient-controls"
+                    object={orientGroupRef as any}
+                    mode={transformMode || 'translate'}
+                    size={0.8}
+                />
+            )}
+        </>
+    );
+});
+
+const DentalAppViewer = forwardRef<DentalViewerRef, DentalViewer3DProps>(({
+    stls,
+    jawOpen,
+    appState = 'IDLE',
+    occlusionMatrix = null,
+    isSplitView = false,
+    upperTransform,
+    onUpperTransformChange,
+    brushSize,
+    transformMode = 'translate',
+    isCompareMode = false,
+}, ref) => {
+    const hasStls = stls.length > 0;
+
+    return (
+        <Canvas
+            shadows
+            camera={{ position: [0, 0, 180], fov: 45 }}
+            gl={{ antialias: true, preserveDrawingBuffer: true }}
+            onContextMenu={(e) => {
+                if (appState === 'PAINTING') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+            }}
+            onPointerMissed={() => {
+                if (appState === 'PAINTING') console.log('Pointer missed mesh during painting');
+            }}
+            style={{ cursor: appState === 'PAINTING' ? 'crosshair' : 'auto' }}
+        >
+            <CameraHandler isSplitView={isSplitView} />
+            <OrbitControls
+                makeDefault
+                minDistance={10}
+                maxDistance={500}
+                enabled={appState !== 'POSITIONING' && appState !== 'ORIENTING'}
+                enablePan={appState !== 'PAINTING'}
+            />
+            <Environment preset="studio" />
+
+            <color attach="background" args={['#181818']} />
+
+            <ambientLight intensity={0.6} />
+            <directionalLight
+                position={[100, 100, 100]}
+                intensity={1.2}
+                castShadow
+                shadow-mapSize={[2048, 2048]}
+                shadow-camera-left={-100}
+                shadow-camera-right={100}
+                shadow-camera-top={100}
+                shadow-camera-bottom={-100}
+            />
+            <directionalLight position={[-100, 50, -50]} intensity={0.4} color="#ffffff" />
+            <pointLight position={[0, -50, 0]} intensity={0.5} color="#444444" />
+
+            {hasStls ? (
+                <Suspense fallback={
+                    <Html center>
+                        <div style={{ color: 'var(--accent-pink)', padding: '20px', background: 'var(--bg-panel)', borderRadius: '8px', border: '1px solid #444', textAlign: 'center', width: '200px' }}>
+                            <h3>Organizando Dinámica...</h3>
+                        </div>
+                    </Html>
+                }>
+                    <LoadedModels
+                        ref={ref}
+                        stls={stls}
+                        jawOpen={jawOpen}
+                        appState={appState}
+                        occlusionMatrix={occlusionMatrix}
+                        isSplitView={isSplitView}
+                        upperTransform={upperTransform}
+                        onUpperTransformChange={onUpperTransformChange}
+                        brushSize={brushSize}
+                        transformMode={transformMode}
+                        isCompareMode={isCompareMode}
+                    />
+                </Suspense>
+            ) : null}
+        </Canvas>
+    );
+});
+
+export default DentalAppViewer;
