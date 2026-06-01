@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import './index.css';
 import DentalAppViewer, { type DentalViewerRef } from './components/DentalAppViewer';
 import UploadScreen from './components/UploadScreen';
@@ -9,9 +9,12 @@ import OcclusionWorker from './engine/occlusionWorker?worker';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import * as THREE from 'three';
 import OcclusionFeedbackModal from './components/OcclusionFeedbackModal';
-import { generateArchFingerprint, generateKnowledgeKey } from './engine/BiteIntelligence';
+import { generateArchFingerprint, generateKnowledgeKey, fetchReferenceSeed } from './engine/BiteIntelligence';
 import { knowledgeBase } from './engine/BiteKnowledgeBase';
 import { detectOcclusalVertices } from './engine/OcclusionSolver';
+import AdminPanel from './components/AdminPanel';
+import { countReferenceCases, insertReferenceCase } from './lib/supabaseClient';
+import type { ReferenceSeed } from './lib/supabaseClient';
 
 type ScreenState = 'UPLOAD' | 'VIEWER';
 type AppState = 'IDLE' | 'POSITIONING' | 'ORIENTING' | 'PAINTING' | 'PRE_ALIGN' | 'SOLVING' | 'DONE';
@@ -44,6 +47,9 @@ function App() {
   const [solverStatus, setSolverStatus] = useState('');
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
   const [isMemoryMatch, setIsMemoryMatch] = useState(false);
+  const [referenceSeed, setReferenceSeed] = useState<ReferenceSeed | null>(null);
+  const [refCount, setRefCount] = useState<number>(0);
+  const [showAdmin, setShowAdmin] = useState(false);
 
   // Store raw STL files for solver access
   const stlFilesRef = useRef<{ upper: File | null; lower: File | null }>({ upper: null, lower: null });
@@ -64,6 +70,13 @@ function App() {
     setJawOpen(0);
     setUpperTransform(undefined);
   }, []);
+
+  // Fetch reference count on mount
+  useEffect(() => {
+    countReferenceCases()
+      .then(setRefCount)
+      .catch(() => setRefCount(0));
+  }, [showAdmin]); // refresh when admin panel closes
 
   // ─── UPPER JAW POSITIONING TOOL ───────────────────────────────────────────
   const togglePositioningMode = () => {
@@ -215,7 +228,7 @@ function App() {
         upperGeom.applyMatrix4(matrix);
       }
 
-      setSolverStatus('Comprobando memoria de IA...');
+      setSolverStatus('Buscando en memoria IA...');
       
       const upperCenterForFP = new THREE.Vector3();
       const lowerCenterForFP = new THREE.Vector3();
@@ -226,13 +239,16 @@ function App() {
       const facingDirFP = new THREE.Vector3().subVectors(upperCenterForFP, lowerCenterForFP).normalize();
       
       let cached = null;
+      let currentUpperFP: ReturnType<typeof generateArchFingerprint> | null = null;
+      let currentLowerFP: ReturnType<typeof generateArchFingerprint> | null = null;
+      
       try {
           const upperMask = detectOcclusalVertices(upperGeom, facingDirFP.clone().multiplyScalar(-1));
           const lowerMask = detectOcclusalVertices(lowerGeom, facingDirFP);
           
-          const upperFP = generateArchFingerprint(upperGeom, upperMask);
-          const lowerFP = generateArchFingerprint(lowerGeom, lowerMask);
-          const key = generateKnowledgeKey(upperFP, lowerFP);
+          currentUpperFP = generateArchFingerprint(upperGeom, upperMask);
+          currentLowerFP = generateArchFingerprint(lowerGeom, lowerMask);
+          const key = generateKnowledgeKey(currentUpperFP, currentLowerFP);
           
           cached = await knowledgeBase.getOcclusion(key);
       } catch (kbError) {
@@ -272,7 +288,25 @@ function App() {
       }
       
       setIsMemoryMatch(false);
-      setSolverStatus('Transfiriendo geometría (0% CPU JS)...');
+      setSolverStatus('Consultando referencias en la nube...');
+
+      // ── Cloud reference seed lookup ────────────────────────────────────
+      let cloudSeed: ReferenceSeed | null = null;
+      if (currentUpperFP && currentLowerFP) {
+        try {
+          cloudSeed = await fetchReferenceSeed(currentUpperFP, currentLowerFP);
+          if (cloudSeed) {
+            setReferenceSeed(cloudSeed);
+            setSolverStatus(`☁️ Referencia "${cloudSeed.caseName}" (${(cloudSeed.similarity * 100).toFixed(0)}% similar)`);
+          } else {
+            setReferenceSeed(null);
+          }
+        } catch {
+          setReferenceSeed(null);
+        }
+      }
+
+      setSolverStatus('Transfiriendo geometría...');
 
       const upperPos = upperGeom.attributes.position.array as Float32Array;
       const upperNorm = upperGeom.attributes.normal?.array as Float32Array | undefined;
@@ -308,7 +342,8 @@ function App() {
           upperPositions: upperPos,
           upperNormals: upperNorm,
           lowerPositions: lowerPos,
-          lowerNormals: lowerNorm
+          lowerNormals: lowerNorm,
+          referenceSeed: cloudSeed ?? undefined,
         });
       });
 
@@ -423,6 +458,7 @@ function App() {
       const lowerFP = generateArchFingerprint(geoms.lower, lowerMask);
       const key = generateKnowledgeKey(upperFP, lowerFP);
 
+      // ── 1. Save to local IndexedDB (same-session fast lookup) ──────────────
       await knowledgeBase.saveOcclusion({
         id: key,
         upperFingerprint: upperFP,
@@ -430,11 +466,11 @@ function App() {
         solution: {
           transformMatrix: occlusionResult.transformMatrix,
           occlusionOffset: { x: occlusionResult.occlusionOffset.x, y: occlusionResult.occlusionOffset.y, z: occlusionResult.occlusionOffset.z },
-          occlusionRotation: { 
-            x: occlusionResult.occlusionRotation.x, 
-            y: occlusionResult.occlusionRotation.y, 
-            z: occlusionResult.occlusionRotation.z, 
-            order: occlusionResult.occlusionRotation.order 
+          occlusionRotation: {
+            x: occlusionResult.occlusionRotation.x,
+            y: occlusionResult.occlusionRotation.y,
+            z: occlusionResult.occlusionRotation.z,
+            order: occlusionResult.occlusionRotation.order
           },
         },
         metadata: {
@@ -444,18 +480,70 @@ function App() {
         }
       });
 
+      // ── 2. Auto-learn: push mathematical contact patterns to cloud ──────────
+      // This runs silently in the background — no geometry is sent, only math.
+      // Over thousands of cases the cloud DB accumulates arch interaction patterns
+      // that make future solves faster and more accurate for everyone.
+      const archType = (() => {
+        const r = upperFP.dimensions.width / (upperFP.dimensions.depth || 1);
+        if (r > 1.1) return 'square';
+        if (r < 0.8) return 'tapered';
+        return 'ovoid';
+      })();
+
+      const upperOcclusal = upperMask.reduce((s: number, v: number) => s + v, 0);
+      const lowerOcclusal = lowerMask.reduce((s: number, v: number) => s + v, 0);
+      const contactRatio =
+        (upperOcclusal / (geoms.upper.attributes.position.count || 1) +
+         lowerOcclusal / (geoms.lower.attributes.position.count || 1)) / 2;
+
+      // Extract bite direction angles from the facing vector
+      const bite_angle_x = Math.asin(Math.max(-1, Math.min(1, facingDir.z)));
+      const bite_angle_y = Math.atan2(facingDir.x, facingDir.y);
+
+      insertReferenceCase({
+        case_name: `auto_${caseName}_${Date.now()}`,
+        upper_vertex_count: upperFP.vertexCount,
+        upper_width:        upperFP.dimensions.width,
+        upper_depth:        upperFP.dimensions.depth,
+        upper_height:       upperFP.dimensions.height,
+        upper_z_histogram:  upperFP.zDistribution,
+        upper_surface_area: upperFP.surfaceAreaApprox,
+        lower_vertex_count: lowerFP.vertexCount,
+        lower_width:        lowerFP.dimensions.width,
+        lower_depth:        lowerFP.dimensions.depth,
+        lower_height:       lowerFP.dimensions.height,
+        lower_z_histogram:  lowerFP.zDistribution,
+        lower_surface_area: lowerFP.surfaceAreaApprox,
+        facing_dir_x:   facingDir.x,
+        facing_dir_y:   facingDir.y,
+        facing_dir_z:   facingDir.z,
+        bite_angle_x,
+        bite_angle_y,
+        bite_angle_z:   occlusionResult.occlusionRotation.z,
+        bite_depth:     upperCenter.distanceTo(lowerCenter),
+        arch_type:      archType,
+        contact_ratio:  contactRatio,
+        verified:       true,
+      }).then(() => {
+        console.log('☁️ Patrón de contacto enviado a la nube (auto-aprendizaje)');
+        setRefCount(prev => prev + 1);
+      }).catch((err) => {
+        // Silent fail — local save already succeeded
+        console.warn('⚠️ Auto-learn cloud push failed (local save OK):', err);
+      });
+
       console.log('🧠 Knowledge Base updated for key:', key);
       setShowFeedbackModal(false);
-      
+
       // After confirmation, proceed with the actual download
       triggerDownloadSTL();
     } catch (e) {
       console.error('Error saving to Knowledge Base:', e);
       setShowFeedbackModal(false);
-      // Fallback: download anyway even if KB save fails?
       triggerDownloadSTL();
     }
-  }, [occlusionResult, triggerDownloadSTL]);
+  }, [occlusionResult, triggerDownloadSTL, caseName]);
 
 
 
@@ -463,7 +551,12 @@ function App() {
 
 
   if (screen === 'UPLOAD') {
-    return <UploadScreen onGenerate={navigateToViewer} />;
+    return (
+      <>
+        <UploadScreen onGenerate={navigateToViewer} onAdmin={() => setShowAdmin(true)} />
+        {showAdmin && <AdminPanel onClose={() => setShowAdmin(false)} />}
+      </>
+    );
   }
 
   const isInWorkflow = appState === 'SOLVING';
@@ -512,6 +605,16 @@ function App() {
             {isMemoryMatch && (
               <span style={{ color: '#4ade80', fontSize: '0.8rem', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px' }}>
                 🧠 Memoria IA Activa
+              </span>
+            )}
+            {referenceSeed && appState === 'DONE' && (
+              <span style={{ color: '#60a5fa', fontSize: '0.8rem', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                ☁️ Ref: {referenceSeed.caseName} ({(referenceSeed.similarity * 100).toFixed(0)}%)
+              </span>
+            )}
+            {refCount > 0 && (
+              <span style={{ background: 'rgba(96,165,250,0.15)', color: '#60a5fa', fontSize: '0.75rem', fontWeight: '600', padding: '2px 8px', borderRadius: '999px', border: '1px solid rgba(96,165,250,0.3)' }}>
+                ☁️ {refCount} refs
               </span>
             )}
             <span style={{ color: 'var(--accent-pink)', fontSize: '0.8rem', fontWeight: 'bold' }}>iBiteSmile AI</span>
@@ -700,6 +803,7 @@ function App() {
         onConfirm={handleOcclusionConfirm}
         onReject={() => setShowFeedbackModal(false)}
       />
+      {showAdmin && <AdminPanel onClose={() => setShowAdmin(false)} />}
     </div>
   );
 }

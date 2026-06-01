@@ -2,9 +2,10 @@ import React, { useState, useRef } from 'react';
 
 interface UploadScreenProps {
     onGenerate: (upperFile: File | null, lowerFile: File | null, title: string) => void;
+    onAdmin: () => void;
 }
 
-export default function UploadScreen({ onGenerate }: UploadScreenProps) {
+export default function UploadScreen({ onGenerate, onAdmin }: UploadScreenProps) {
     const [upperJaw, setUpperJaw] = useState<File | null>(null);
     const [lowerJaw, setLowerJaw] = useState<File | null>(null);
     const [caseTitle, setCaseTitle] = useState('Untitled');
@@ -147,6 +148,23 @@ export default function UploadScreen({ onGenerate }: UploadScreenProps) {
                     </div>
                 </div>
             </div>
+
+            {/* Admin button — fixed position, inside root div */}
+            <button
+                onClick={onAdmin}
+                style={{
+                    position: 'fixed', bottom: 20, right: 24,
+                    background: 'transparent', border: '1px solid #333',
+                    color: '#555', borderRadius: '8px', padding: '6px 12px',
+                    fontSize: '0.75rem', cursor: 'pointer', transition: 'all 0.2s',
+                    display: 'flex', alignItems: 'center', gap: '6px',
+                }}
+                onMouseEnter={e => { (e.currentTarget.style.color = '#888'); (e.currentTarget.style.borderColor = '#555'); }}
+                onMouseLeave={e => { (e.currentTarget.style.color = '#555'); (e.currentTarget.style.borderColor = '#333'); }}
+                title="Panel de administrador"
+            >
+                ⚙️ Admin
+            </button>
         </div>
     );
 }

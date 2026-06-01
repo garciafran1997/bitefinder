@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
-import { solveOcclusion } from './OcclusionSolver';
+import { solveOcclusion, type ReferenceSeed } from './OcclusionSolver';
 
 // Add the extension functions to Three's geometry core
 (THREE.BufferGeometry.prototype as any).computeBoundsTree = computeBoundsTree;
@@ -12,7 +12,8 @@ self.onmessage = function (e) {
     const {
         upperPositions, upperNormals,
         lowerPositions, lowerNormals,
-        userConfig, userOcclusalMask
+        userConfig, userOcclusalMask,
+        referenceSeed
     } = data;
 
     try {
@@ -32,7 +33,7 @@ self.onmessage = function (e) {
             self.postMessage({ type: 'progress', progress, status });
         };
 
-        const result = solveOcclusion(upperGeom, lowerGeom, onProgress, userConfig, userOcclusalMask);
+        const result = solveOcclusion(upperGeom, lowerGeom, onProgress, userConfig, userOcclusalMask, referenceSeed as ReferenceSeed | undefined);
 
         // --- Compute Heatmaps in the worker! ---
         onProgress(0.95, 'Generando Mapa de Calor en segundo plano...');

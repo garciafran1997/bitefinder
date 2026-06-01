@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getAllReferenceCases, type ReferenceSeed } from '../lib/supabaseClient';
 
 /**
  * Bite Intelligence Arch Descriptor
@@ -123,10 +124,113 @@ export function areArchesSimilar(
 
 /**
  * Generates a stable hash string for a pair of fingerprints.
- * Used as a key in the database.
+ * Used as a key in the local IndexedDB database.
  */
 export function generateKnowledgeKey(upper: ArchFingerprint, lower: ArchFingerprint): string {
-    // We use vertex counts and dimensions as a "loose" hash
-    // In a production environment, we'd use a more robust hashing algorithm
     return `u${upper.vertexCount}_${upper.dimensions.width.toFixed(2)}x${upper.dimensions.depth.toFixed(2)}_l${lower.vertexCount}_${lower.dimensions.width.toFixed(2)}x${lower.dimensions.depth.toFixed(2)}`;
+}
+
+// ─── Cloud Reference Lookup ──────────────────────────────────────────────────
+
+/**
+ * Computes a 0–1 similarity score between the current case and a reference case
+ * stored in Supabase.  Weights: dimensions 55%, Z-histogram 30%, vertex count 15%.
+ */
+function computeCloudSimilarity(
+    upperFP: ArchFingerprint,
+    lowerFP: ArchFingerprint,
+    ref: {
+        upper_width: number; upper_depth: number; upper_height: number;
+        upper_vertex_count: number; upper_z_histogram: number[];
+        lower_width: number; lower_depth: number; lower_height: number;
+        lower_vertex_count: number; lower_z_histogram: number[];
+    }
+): number {
+    const dimSim = (a: number, b: number, tol: number) =>
+        Math.max(0, 1 - Math.abs(a - b) / (tol * Math.max(Math.abs(a), 1)));
+
+    // Upper dimensions
+    const uW = dimSim(upperFP.dimensions.width,  ref.upper_width,  0.3);
+    const uD = dimSim(upperFP.dimensions.depth,  ref.upper_depth,  0.3);
+    const uH = dimSim(upperFP.dimensions.height, ref.upper_height, 0.3);
+
+    // Lower dimensions
+    const lW = dimSim(lowerFP.dimensions.width,  ref.lower_width,  0.3);
+    const lD = dimSim(lowerFP.dimensions.depth,  ref.lower_depth,  0.3);
+    const lH = dimSim(lowerFP.dimensions.height, ref.lower_height, 0.3);
+
+    const dimScore = (uW + uD + uH + lW + lD + lH) / 6;
+
+    // Histogram correlation (Bhattacharyya-like intersection)
+    let histScore = 0;
+    const uHist = ref.upper_z_histogram;
+    const lHist = ref.lower_z_histogram;
+    if (upperFP.zDistribution.length === uHist.length) {
+        for (let i = 0; i < upperFP.zDistribution.length; i++)
+            histScore += Math.min(upperFP.zDistribution[i], uHist[i]);
+    }
+    let lHistScore = 0;
+    if (lowerFP.zDistribution.length === lHist.length) {
+        for (let i = 0; i < lowerFP.zDistribution.length; i++)
+            lHistScore += Math.min(lowerFP.zDistribution[i], lHist[i]);
+    }
+    const combinedHist = (histScore + lHistScore) / 2;
+
+    // Vertex count closeness
+    const uVC = dimSim(upperFP.vertexCount, ref.upper_vertex_count, 0.25);
+    const lVC = dimSim(lowerFP.vertexCount, ref.lower_vertex_count, 0.25);
+    const vcScore = (uVC + lVC) / 2;
+
+    return dimScore * 0.55 + combinedHist * 0.30 + vcScore * 0.15;
+}
+
+/**
+ * Fetches the best matching reference seed from the cloud (Supabase).
+ * Returns null if no case reaches the minimum similarity threshold.
+ *
+ * @param upperFP   Fingerprint of the upper arch being solved
+ * @param lowerFP   Fingerprint of the lower arch being solved
+ * @param threshold Minimum similarity (0–1) to accept; default 0.75
+ */
+export async function fetchReferenceSeed(
+    upperFP: ArchFingerprint,
+    lowerFP: ArchFingerprint,
+    threshold = 0.75
+): Promise<ReferenceSeed | null> {
+    try {
+        const cases = await getAllReferenceCases();
+        if (!cases || cases.length === 0) return null;
+
+        let bestSim = -1;
+        let bestCase = null;
+
+        for (const c of cases) {
+            const sim = computeCloudSimilarity(upperFP, lowerFP, c);
+            if (sim > bestSim) {
+                bestSim = sim;
+                bestCase = c;
+            }
+        }
+
+        if (!bestCase || bestSim < threshold) return null;
+
+        console.log(`☁️ Referencia encontrada: "${bestCase.case_name}" (similitud: ${(bestSim * 100).toFixed(1)}%)`);
+
+        return {
+            facingDir: {
+                x: bestCase.facing_dir_x,
+                y: bestCase.facing_dir_y,
+                z: bestCase.facing_dir_z,
+            },
+            bite_angle_x: bestCase.bite_angle_x,
+            bite_angle_y: bestCase.bite_angle_y,
+            bite_angle_z: bestCase.bite_angle_z,
+            bite_depth: bestCase.bite_depth,
+            similarity: bestSim,
+            caseName: bestCase.case_name,
+        };
+    } catch (err) {
+        console.warn('⚠️ No se pudo obtener referencia de la nube:', err);
+        return null;
+    }
 }
