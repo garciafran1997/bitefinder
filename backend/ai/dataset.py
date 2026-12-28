@@ -20,7 +20,7 @@ import trimesh
 
 # Reuse Supabase download/cache helpers from backend/benchmark.py
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from benchmark import fetch_cases_with_stls, download_cached  # noqa: E402
+from benchmark import fetch_cases_with_stls, download_cached, load_stl_mesh  # noqa: E402
 from solver import _normalize, _extract_occlusal_surface  # noqa: E402
 
 
@@ -56,8 +56,8 @@ class DentalOcclusionDataset(Dataset):
         for c in all_cases:
             u_path = download_cached(c["upper_stl_path"])
             l_path = download_cached(c["lower_stl_path"])
-            u_mesh = trimesh.load(u_path, force="mesh")
-            l_mesh = trimesh.load(l_path, force="mesh")
+            u_mesh = load_stl_mesh(u_path)
+            l_mesh = load_stl_mesh(l_path)
 
             up = np.asarray(u_mesh.vertices, dtype=np.float64)
             un = _normalize(np.asarray(u_mesh.vertex_normals, dtype=np.float64))

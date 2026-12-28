@@ -126,6 +126,17 @@ function sanitizeSegment(name: string): string {
     .slice(0, 60) || 'case';
 }
 
+async function gzipFile(file: File): Promise<{ blob: Blob; compressed: boolean }> {
+  if (typeof CompressionStream === 'undefined') {
+    return { blob: file, compressed: false };
+  }
+  const stream = file.stream().pipeThrough(new CompressionStream('gzip'));
+  const blob = await new Response(stream, {
+    headers: { 'Content-Type': 'application/gzip' },
+  }).blob();
+  return { blob, compressed: true };
+}
+
 export async function uploadSTLFile(
   file: File,
   caseName: string,
@@ -133,17 +144,19 @@ export async function uploadSTLFile(
   folderId?: string
 ): Promise<{ path: string; size: number }> {
   const prefix = folderId ?? `${Date.now()}_${sanitizeSegment(caseName)}`;
-  const objectPath = `${prefix}/${jaw}.stl`;
+  const { blob, compressed } = await gzipFile(file);
+  const ext = compressed ? 'stl.gz' : 'stl';
+  const objectPath = `${prefix}/${jaw}.${ext}`;
 
   const res = await fetch(`${STORAGE_URL}/object/${STL_STORAGE_BUCKET}/${objectPath}`, {
     method: 'POST',
     headers: {
       apikey: SUPABASE_ANON_KEY,
       Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-      'Content-Type': 'application/octet-stream',
+      'Content-Type': compressed ? 'application/gzip' : 'application/octet-stream',
       'x-upsert': 'true',
     },
-    body: file,
+    body: blob,
   });
 
   if (!res.ok) {
@@ -153,7 +166,7 @@ export async function uploadSTLFile(
     );
   }
 
-  return { path: objectPath, size: file.size };
+  return { path: objectPath, size: blob.size };
 }
 
 export async function deleteSTLFiles(paths: string[]): Promise<void> {

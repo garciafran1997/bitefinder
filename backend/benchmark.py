@@ -9,6 +9,8 @@ and measures the exact recovery error in millimeters and degrees!
 
 from __future__ import annotations
 
+import gzip
+import io
 import os
 from pathlib import Path
 from typing import List, Dict
@@ -55,6 +57,15 @@ def download_cached(stl_path: str) -> Path:
     return local_path
 
 
+def load_stl_mesh(path: Path) -> trimesh.Trimesh:
+    """Load either plain .stl or gzip-compressed .stl.gz transparently."""
+    if str(path).lower().endswith(".gz"):
+        with gzip.open(path, "rb") as f:
+            raw = f.read()
+        return trimesh.load(io.BytesIO(raw), file_type="stl", force="mesh")
+    return trimesh.load(path, force="mesh")
+
+
 def run_benchmark():
     cases = fetch_cases_with_stls()
     if not cases:
@@ -78,8 +89,8 @@ def run_benchmark():
         u_file = download_cached(c["upper_stl_path"])
         l_file = download_cached(c["lower_stl_path"])
 
-        upper_mesh = trimesh.load(u_file, force="mesh")
-        lower_mesh = trimesh.load(l_file, force="mesh")
+        upper_mesh = load_stl_mesh(u_file)
+        lower_mesh = load_stl_mesh(l_file)
 
         u_pos = np.asarray(upper_mesh.vertices, dtype=np.float64)
         u_nrm = np.asarray(upper_mesh.vertex_normals, dtype=np.float64)
