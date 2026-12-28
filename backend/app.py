@@ -84,3 +84,28 @@ async def solve_stl(
         return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"STL solver error: {exc}") from exc
+
+
+# Optional Gradio mount so Hugging Face Spaces runs this cleanly on FREE Gradio SDK
+if __name__ == "__main__":
+    import os
+    import uvicorn
+
+    try:
+        import gradio as gr
+
+        with gr.Blocks(title="BiteFinder 6-DoF Occlusion Engine") as demo:
+            gr.Markdown(
+                "# 🦷 BiteFinder Scientific 6-DoF Occlusion Engine\n"
+                "API activa y lista para recibir peticiones desde **BiteFinder**.\n\n"
+                "- `GET /health`\n"
+                "- `POST /solve-arrays`\n"
+                "- `POST /solve-stl`"
+            )
+
+        app = gr.mount_gradio_app(app, demo, path="/")
+    except ImportError:
+        pass
+
+    port = int(os.environ.get("PORT", "7860"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
