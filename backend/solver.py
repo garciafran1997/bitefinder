@@ -33,8 +33,8 @@ from scipy.spatial.transform import Rotation
 
 @dataclass
 class SolverConfig:
-    coarse_samples: int = 1200
-    fine_samples: int = 2800
+    coarse_samples: int = 600
+    fine_samples: int = 1400
     penetration_tolerance_mm: float = 0.06
     contact_threshold_mm: float = 0.22
     near_contact_mm: float = 1.50
@@ -301,9 +301,9 @@ def solve_occlusion_arrays(
     # Build fast cKDTree on the FULL upper arch (voxel-downsampled).
     # Using the full surface (incl. lingual incisor faces) is critical for a correct
     # inside/outside sign in the overbite region; the occlusal-only subset gives false collisions.
-    voxel = 0.2
+    voxel = 0.35
     upper_sdf_pts, upper_sdf_nrm = _voxel_downsample(upper_pos, upper_nrm, voxel)
-    while len(upper_sdf_pts) > 90000:
+    while len(upper_sdf_pts) > 25000:
         voxel *= 1.25
         upper_sdf_pts, upper_sdf_nrm = _voxel_downsample(upper_pos, upper_nrm, voxel)
     upper_sdf_nrm = _normalize(upper_sdf_nrm)
@@ -329,26 +329,29 @@ def solve_occlusion_arrays(
     init_t_up_est = float(np.dot(delta_c, up_axis))
 
     # 1D scan along closing axis (up_axis) to find exact first-contact height
+    seat_pts = coarse_pts[:350]
+    seat_nrm = coarse_nrm[:350]
+
     def _seat_score(t_r: float, t_a: float, u: float) -> float:
         R, t = _build_transform(
             np.array([t_r, t_a, u, 0.0, 0.0, 0.0]),
             lower_pivot, right_axis, ap_axis, up_axis,
         )
-        pts_t = coarse_pts @ R.T + t
+        pts_t = seat_pts @ R.T + t
         signed, _, _ = _evaluate_signed_distances(
-            pts_t, coarse_nrm, upper_tree, upper_occ_pts, upper_occ_nrm, max_query_dist=25.0
+            pts_t, seat_nrm, upper_tree, upper_occ_pts, upper_occ_nrm, max_query_dist=25.0
         )
         pen_excess = np.maximum(0.0, -signed - 0.25)
         pos = np.clip(signed, 0.0, 15.0)
         # Close the gap until the calibrated collision barrier stops the jaw
         return float(np.mean(pos) + 250.0 * np.mean(pen_excess ** 2) + 20.0 * np.mean(pen_excess))
 
-    def _scan_vertical(t_r: float, t_a: float, center_up: float, half_range: float = 20.0) -> float:
-        # Two-stage search: 2 mm grid, then 0.5 mm refinement around the best height
-        grid = np.arange(center_up - half_range, center_up + half_range + 1e-6, 2.0)
+    def _scan_vertical(t_r: float, t_a: float, center_up: float, half_range: float = 18.0) -> float:
+        # Two-stage search: 3 mm grid, then 0.6 mm refinement around the best height
+        grid = np.arange(center_up - half_range, center_up + half_range + 1e-6, 3.0)
         scores = [_seat_score(t_r, t_a, u) for u in grid]
         u0 = float(grid[int(np.argmin(scores))])
-        fine = np.arange(u0 - 1.5, u0 + 1.5 + 1e-6, 0.5)
+        fine = np.arange(u0 - 1.8, u0 + 1.8 + 1e-6, 0.6)
         scores_f = [_seat_score(t_r, t_a, u) for u in fine]
         return float(fine[int(np.argmin(scores_f))])
 
@@ -440,9 +443,9 @@ def solve_occlusion_arrays(
     coarse_obj = make_objective(coarse_pts, coarse_nrm, c_ant, c_pl, c_pr, query_dist=12.0)
 
     candidates = []
-    for dr in (-4.0, -2.0, 0.0, 2.0, 4.0):
-        for da in (-6.0, -4.0, -2.0, 0.0, 2.0, 4.0, 6.0):
-            u_seat = _scan_vertical(dr, da, u_zero, half_range=12.0)
+    for dr in (-3.0, 0.0, 3.0):
+        for da in (-4.0, 0.0, 4.0):
+            u_seat = _scan_vertical(dr, da, u_zero, half_range=8.0)
             candidates.append(np.array([dr, da, u_seat, 0.0, 0.0, 0.0]))
     for tilt in (np.deg2rad(3.0), -np.deg2rad(3.0)):
         candidates.append(np.array([0.0, 0.0, u_zero, tilt, 0.0, 0.0]))
@@ -455,13 +458,13 @@ def solve_occlusion_arrays(
     best_coarse_val = 1e18
     best_coarse_x = scored_seeds[0][1]
 
-    # Full coarse polish of the 3 best seated seeds
-    for _, seed_x in scored_seeds[:3]:
+    # Fast coarse polish of the 2 best seated seeds
+    for _, seed_x in scored_seeds[:2]:
         res_c = minimize(
             coarse_obj,
             seed_x,
             method="Powell",
-            options={"maxiter": 60, "xtol": 1e-2, "ftol": 1e-3},
+            options={"maxiter": 25, "xtol": 2e-2, "ftol": 2e-3},
         )
         if res_c.fun < best_coarse_val:
             best_coarse_val = float(res_c.fun)
@@ -481,9 +484,9 @@ def solve_occlusion_arrays(
         method="Nelder-Mead",
         options={
             "initial_simplex": simplex,
-            "maxiter": 260,
-            "xatol": 1e-3,
-            "fatol": 1e-4,
+            "maxiter": 130,
+            "xatol": 2e-3,
+            "fatol": 5e-4,
         },
     )
 
