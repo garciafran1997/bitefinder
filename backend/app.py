@@ -5,6 +5,7 @@ Runs locally (uvicorn app:app --port 7860) or on Hugging Face Spaces (Docker, 16
 
 from __future__ import annotations
 
+import gc
 import io
 import numpy as np
 import trimesh
@@ -53,6 +54,8 @@ async def solve_arrays(
             raise HTTPException(status_code=400, detail="Meshes must have at least 50 vertices.")
 
         result = solve_occlusion_arrays(u_pos, u_nrm, l_pos, l_nrm)
+        del u_pos, u_nrm, l_pos, l_nrm
+        gc.collect()
         return result
     except HTTPException:
         raise
@@ -81,6 +84,8 @@ async def solve_stl(
             np.asarray(lower_mesh.vertices, dtype=np.float32),
             np.asarray(lower_mesh.vertex_normals, dtype=np.float32),
         )
+        del upper_mesh, lower_mesh
+        gc.collect()
         return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"STL solver error: {exc}") from exc
