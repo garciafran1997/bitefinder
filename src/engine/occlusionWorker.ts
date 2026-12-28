@@ -13,7 +13,8 @@ self.onmessage = function (e) {
         upperPositions, upperNormals,
         lowerPositions, lowerNormals,
         userConfig, userOcclusalMask,
-        referenceSeed
+        referenceSeed,
+        precomputedResult
     } = data;
 
     try {
@@ -33,7 +34,9 @@ self.onmessage = function (e) {
             self.postMessage({ type: 'progress', progress, status });
         };
 
-        const result = solveOcclusion(upperGeom, lowerGeom, onProgress, userConfig, userOcclusalMask, referenceSeed as ReferenceSeed | undefined);
+        const result = precomputedResult
+            ? precomputedResult
+            : solveOcclusion(upperGeom, lowerGeom, onProgress, userConfig, userOcclusalMask, referenceSeed as ReferenceSeed | undefined);
 
         // --- Compute Heatmaps in the worker! ---
         onProgress(0.95, 'Generando Mapa de Calor en segundo plano...');

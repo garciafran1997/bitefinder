@@ -10,6 +10,7 @@ import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import * as THREE from 'three';
 import OcclusionFeedbackModal from './components/OcclusionFeedbackModal';
 import { generateArchFingerprint, generateKnowledgeKey, fetchReferenceSeed } from './engine/BiteIntelligence';
+import { isPythonSolverAvailable, solveWithPythonBackend } from './engine/pythonSolverClient';
 import { knowledgeBase } from './engine/BiteKnowledgeBase';
 import { detectOcclusalVertices } from './engine/OcclusionSolver';
 import AdminPanel from './components/AdminPanel';
@@ -306,12 +307,39 @@ function App() {
         }
       }
 
-      setSolverStatus('Transfiriendo geometría...');
+      if (!upperGeom.attributes.normal) upperGeom.computeVertexNormals();
+      if (!lowerGeom.attributes.normal) lowerGeom.computeVertexNormals();
 
       const upperPos = upperGeom.attributes.position.array as Float32Array;
-      const upperNorm = upperGeom.attributes.normal?.array as Float32Array | undefined;
+      const upperNorm = upperGeom.attributes.normal.array as Float32Array;
       const lowerPos = lowerGeom.attributes.position.array as Float32Array;
-      const lowerNorm = lowerGeom.attributes.normal?.array as Float32Array | undefined;
+      const lowerNorm = lowerGeom.attributes.normal.array as Float32Array;
+
+      // ── Try Scientific 6-DoF Python Backend first (if running) ─────────
+      let pythonResult: OcclusionResult | null = null;
+      const pythonUrl = await isPythonSolverAvailable();
+      if (pythonUrl) {
+        try {
+          setSolverProgress(0.15);
+          setSolverStatus('🐍 Resolviendo oclusión 6-DoF en motor científico Python...');
+          pythonResult = await solveWithPythonBackend(
+            pythonUrl,
+            upperPos,
+            upperNorm,
+            lowerPos,
+            lowerNorm
+          );
+          setSolverProgress(0.85);
+          setSolverStatus('Generando mapa de calor de contactos...');
+        } catch (pyErr) {
+          console.warn('⚠️ Motor Python falló, usando WebWorker local:', pyErr);
+          pythonResult = null;
+        }
+      }
+
+      if (!pythonResult) {
+        setSolverStatus('Transfiriendo geometría...');
+      }
 
       const result = await new Promise<OcclusionResult>((resolve, reject) => {
         const worker = new OcclusionWorker();
@@ -326,7 +354,7 @@ function App() {
               viewerRef.current?.updateHeatmaps(upperHeatmap, lowerHeatmap);
             }
             worker.terminate();
-            resolve(result);
+            resolve(pythonResult ?? result);
           } else if (type === 'error') {
             worker.terminate();
             reject(new Error(error));
@@ -344,6 +372,7 @@ function App() {
           lowerPositions: lowerPos,
           lowerNormals: lowerNorm,
           referenceSeed: cloudSeed ?? undefined,
+          precomputedResult: pythonResult ?? undefined,
         });
       });
 

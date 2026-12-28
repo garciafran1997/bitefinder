@@ -24,3 +24,8 @@ dist-ssr
 *.sw?
 
 .vercel
+
+# Python backend cache & virtualenv
+backend/.venv/
+backend/.cache/
+backend/__pycache__/
