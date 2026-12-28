@@ -4,6 +4,8 @@ import {
   insertReferenceCase,
   getAllReferenceCases,
   deleteReferenceCase,
+  uploadSTLFile,
+  getSTLPublicUrl,
   type ReferenceCase,
 } from '../lib/supabaseClient';
 
@@ -85,15 +87,39 @@ export default function AdminPanel({ onClose }: AdminPanelProps) {
     setUploadError('');
     setUploadStatus('Iniciando extracción...');
     try {
+      const trimmedName = caseName.trim();
       const params = await extractReferenceParams(
         upperFile,
         lowerFile,
-        caseName.trim(),
+        trimmedName,
         (msg) => setUploadStatus(msg)
       );
-      setUploadStatus('Subiendo a la nube...');
-      await insertReferenceCase(params);
-      setUploadStatus('✅ ¡Caso registrado correctamente!');
+
+      const folderId = `${Date.now()}_${trimmedName
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 60) || 'case'}`;
+
+      const upperMB = (upperFile.size / (1024 * 1024)).toFixed(1);
+      setUploadStatus(`Subiendo STL superior (${upperMB} MB) a Storage...`);
+      const upperUpload = await uploadSTLFile(upperFile, trimmedName, 'upper', folderId);
+
+      const lowerMB = (lowerFile.size / (1024 * 1024)).toFixed(1);
+      setUploadStatus(`Subiendo STL inferior (${lowerMB} MB) a Storage...`);
+      const lowerUpload = await uploadSTLFile(lowerFile, trimmedName, 'lower', folderId);
+
+      setUploadStatus('Registrando caso en base de datos...');
+      await insertReferenceCase({
+        ...params,
+        upper_stl_path: upperUpload.path,
+        lower_stl_path: lowerUpload.path,
+        upper_stl_size: upperUpload.size,
+        lower_stl_size: lowerUpload.size,
+      });
+
+      setUploadStatus('✅ ¡Caso y archivos STL guardados correctamente en la nube!');
       setUpperFile(null);
       setLowerFile(null);
       setCaseName('');
@@ -106,11 +132,12 @@ export default function AdminPanel({ onClose }: AdminPanelProps) {
     }
   };
 
-  const handleDeleteCase = async (id: string) => {
-    if (!confirm('¿Eliminar este caso de referencia?')) return;
+  const handleDeleteCase = async (item: ReferenceCase) => {
+    if (!item.id) return;
+    if (!confirm('¿Eliminar este caso de referencia y sus archivos STL guardados?')) return;
     try {
-      await deleteReferenceCase(id);
-      setCases((prev) => prev.filter((c) => c.id !== id));
+      await deleteReferenceCase(item.id, [item.upper_stl_path, item.lower_stl_path]);
+      setCases((prev) => prev.filter((c) => c.id !== item.id));
     } catch (e) {
       alert('Error al eliminar: ' + (e as Error).message);
     }
@@ -185,8 +212,8 @@ export default function AdminPanel({ onClose }: AdminPanelProps) {
               Registrar Nuevo Caso de Referencia
             </h3>
             <p className="admin-section-desc">
-              Sube dos STLs ya alineados en oclusión correcta. El sistema extraerá los parámetros
-              automáticamente y los guardará en la nube como referencia para futuros casos.
+              Sube dos STLs ya alineados en oclusión correcta. El sistema guardará los archivos STL
+              completos en Supabase Storage y extraerá sus parámetros para benchmarks y entrenamiento 3D.
             </p>
 
             <div className="admin-upload-grid">
@@ -291,38 +318,80 @@ export default function AdminPanel({ onClose }: AdminPanelProps) {
                       <th>Nombre</th>
                       <th>Tipo de Arco</th>
                       <th>Ancho Sup.</th>
-                      <th>Contacto</th>
+                      <th>STL 3D</th>
                       <th>Fecha</th>
                       <th></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {cases.map((c) => (
-                      <tr key={c.id}>
-                        <td className="admin-case-name">{c.case_name}</td>
-                        <td>
-                          <span className={`admin-arch-badge arch-${c.arch_type}`}>
-                            {archBadge(c.arch_type)}
-                          </span>
-                        </td>
-                        <td>{c.upper_width.toFixed(1)} mm</td>
-                        <td>{(c.contact_ratio * 100).toFixed(1)}%</td>
-                        <td className="admin-date">
-                          {c.uploaded_at
-                            ? new Date(c.uploaded_at).toLocaleDateString('es-ES')
-                            : '—'}
-                        </td>
-                        <td>
-                          <button
-                            className="btn-admin-delete"
-                            onClick={() => c.id && handleDeleteCase(c.id)}
-                            title="Eliminar caso"
-                          >
-                            🗑️
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {cases.map((c) => {
+                      const hasStl = Boolean(c.upper_stl_path && c.lower_stl_path);
+                      const totalMb =
+                        ((c.upper_stl_size ?? 0) + (c.lower_stl_size ?? 0)) / (1024 * 1024);
+                      return (
+                        <tr key={c.id}>
+                          <td className="admin-case-name">{c.case_name}</td>
+                          <td>
+                            <span className={`admin-arch-badge arch-${c.arch_type}`}>
+                              {archBadge(c.arch_type)}
+                            </span>
+                          </td>
+                          <td>{c.upper_width.toFixed(1)} mm</td>
+                          <td>
+                            {hasStl ? (
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  fontSize: '0.78rem',
+                                  color: '#4ade80',
+                                }}
+                                title={`${totalMb.toFixed(1)} MB en Supabase Storage`}
+                              >
+                                ✅ {totalMb > 0 ? `${totalMb.toFixed(1)} MB` : 'Guardado'}
+                                <a
+                                  href={getSTLPublicUrl(c.upper_stl_path!)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={{ color: '#60a5fa', textDecoration: 'underline' }}
+                                  title="Descargar STL superior"
+                                >
+                                  Sup
+                                </a>
+                                <a
+                                  href={getSTLPublicUrl(c.lower_stl_path!)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={{ color: '#60a5fa', textDecoration: 'underline' }}
+                                  title="Descargar STL inferior"
+                                >
+                                  Inf
+                                </a>
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                                ⚠️ Solo datos
+                              </span>
+                            )}
+                          </td>
+                          <td className="admin-date">
+                            {c.uploaded_at
+                              ? new Date(c.uploaded_at).toLocaleDateString('es-ES')
+                              : '—'}
+                          </td>
+                          <td>
+                            <button
+                              className="btn-admin-delete"
+                              onClick={() => handleDeleteCase(c)}
+                              title="Eliminar caso"
+                            >
+                              🗑️
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -335,6 +404,12 @@ export default function AdminPanel({ onClose }: AdminPanelProps) {
               <div className="admin-stat">
                 <span className="admin-stat-value">{cases.length}</span>
                 <span className="admin-stat-label">Casos totales</span>
+              </div>
+              <div className="admin-stat">
+                <span className="admin-stat-value" style={{ color: '#4ade80' }}>
+                  {cases.filter((c) => c.upper_stl_path && c.lower_stl_path).length}
+                </span>
+                <span className="admin-stat-label">Con STL 3D</span>
               </div>
               <div className="admin-stat">
                 <span className="admin-stat-value">

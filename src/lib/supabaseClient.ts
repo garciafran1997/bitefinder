@@ -3,9 +3,11 @@
  * Thin REST wrapper around Supabase — uses native fetch, no SDK needed.
  */
 
-const SUPABASE_URL = 'https://iitvzztzbxherdhdreuq.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlpdHZ6enR6YnhoZXJkaGRyZXVxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODAzMjgwNzMsImV4cCI6MjA5NTkwNDA3M30.VPGJc8YKt_EaC5WH3vWtXzyw5gZ1MOQT-i32-J71xG8';
+const SUPABASE_URL = 'https://fdtledshncgswjgnjoqi.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_TT6mRGVJDLn-Fj-EHF_Mjw_A6kvUxh2';
 const REST_URL = `${SUPABASE_URL}/rest/v1`;
+const STORAGE_URL = `${SUPABASE_URL}/storage/v1`;
+export const STL_STORAGE_BUCKET = 'stl-references';
 
 const BASE_HEADERS: Record<string, string> = {
   apikey: SUPABASE_ANON_KEY,
@@ -48,6 +50,12 @@ export interface ReferenceCase {
   arch_type: string; // 'square' | 'tapered' | 'ovoid'
   contact_ratio: number;
   verified: boolean;
+
+  // Stored full STL files in Supabase Storage (for benchmarking & 3D AI training)
+  upper_stl_path?: string | null;
+  lower_stl_path?: string | null;
+  upper_stl_size?: number | null;
+  lower_stl_size?: number | null;
 }
 
 /** Minimal seed passed to the occlusion solver to warm-start the search. */
@@ -86,12 +94,87 @@ export async function getAllReferenceCases(): Promise<ReferenceCase[]> {
   return res.json();
 }
 
-export async function deleteReferenceCase(id: string): Promise<void> {
+export async function deleteReferenceCase(
+  id: string,
+  stlPaths?: (string | null | undefined)[]
+): Promise<void> {
+  // Best-effort cleanup of stored STL files
+  const validPaths = (stlPaths ?? []).filter((p): p is string => Boolean(p));
+  if (validPaths.length > 0) {
+    try {
+      await deleteSTLFiles(validPaths);
+    } catch (e) {
+      console.warn('No se pudieron borrar los STL de Storage:', e);
+    }
+  }
+
   const res = await fetch(`${REST_URL}/reference_cases?id=eq.${id}`, {
     method: 'DELETE',
     headers: BASE_HEADERS,
   });
   if (!res.ok) throw new Error('Error al eliminar caso de Supabase');
+}
+
+// ─── Storage Helpers (Full STL Archive) ──────────────────────────────────────
+
+function sanitizeSegment(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60) || 'case';
+}
+
+export async function uploadSTLFile(
+  file: File,
+  caseName: string,
+  jaw: 'upper' | 'lower',
+  folderId?: string
+): Promise<{ path: string; size: number }> {
+  const prefix = folderId ?? `${Date.now()}_${sanitizeSegment(caseName)}`;
+  const objectPath = `${prefix}/${jaw}.stl`;
+
+  const res = await fetch(`${STORAGE_URL}/object/${STL_STORAGE_BUCKET}/${objectPath}`, {
+    method: 'POST',
+    headers: {
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      'Content-Type': 'application/octet-stream',
+      'x-upsert': 'true',
+    },
+    body: file,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(
+      `Error subiendo STL (${jaw}) a Supabase Storage. Asegúrate de haber ejecutado supabase/step1_stl_storage.sql. Detalle: ${errText}`
+    );
+  }
+
+  return { path: objectPath, size: file.size };
+}
+
+export async function deleteSTLFiles(paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const res = await fetch(`${STORAGE_URL}/object/${STL_STORAGE_BUCKET}`, {
+    method: 'DELETE',
+    headers: {
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ prefixes: paths }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Error eliminando STL de Storage: ${errText}`);
+  }
+}
+
+export function getSTLPublicUrl(path: string): string {
+  return `${STORAGE_URL}/object/public/${STL_STORAGE_BUCKET}/${path}`;
 }
 
 export async function countReferenceCases(): Promise<number> {
