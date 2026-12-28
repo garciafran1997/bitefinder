@@ -780,15 +780,38 @@ function App() {
                 </button>
               </div>
             ) : (appState === 'POSITIONING' || appState === 'ORIENTING') ? (
-              <div style={{ display: 'flex', gap: '8px', marginRight: '16px' }}>
+              <div style={{ display: 'flex', gap: '8px', marginRight: '16px', alignItems: 'center' }}>
                 {appState === 'POSITIONING' && (
-                  <button
-                    className="btn-accent"
-                    style={{ padding: '0 40px', fontSize: '1.1rem' }}
-                    onClick={acceptPosition}
-                  >
-                    Aceptar Posición
-                  </button>
+                  <>
+                    <button
+                      className={transformMode === 'translate' ? 'btn-accent' : 'btn-secondary'}
+                      onClick={() => setTransformMode('translate')}
+                      title="Mover maxilar superior (flechas)"
+                    >
+                      ↔️ Mover
+                    </button>
+                    <button
+                      className={transformMode === 'rotate' ? 'btn-accent' : 'btn-secondary'}
+                      onClick={() => setTransformMode('rotate')}
+                      title="Rotar maxilar superior (aros)"
+                    >
+                      🔄 Rotar
+                    </button>
+                    <button
+                      className="btn-secondary"
+                      onClick={() => setUpperTransform(undefined)}
+                      title="Volver a la posición original"
+                    >
+                      ↺ Resetear
+                    </button>
+                    <button
+                      className="btn-accent"
+                      style={{ padding: '0 32px', fontSize: '1.05rem' }}
+                      onClick={acceptPosition}
+                    >
+                      Aceptar Posición
+                    </button>
+                  </>
                 )}
                 {appState === 'ORIENTING' && (
                   <button
