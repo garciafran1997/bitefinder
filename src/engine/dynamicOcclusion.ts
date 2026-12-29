@@ -248,32 +248,44 @@ export function bakeKeyframeHeatmap(
 }
 
 /**
- * Build patient-specific contact-following excursion tables (fast ~120 ms).
+ * Build patient-specific contact-following excursion tables asynchronously in tiny chunks
+ * so the browser UI NEVER freezes (neither at DONE nor when clicking Lateralidades).
  */
-export function buildExcursionTables(
+export async function buildExcursionTablesAsync(
   upperGeom: THREE.BufferGeometry,
   lowerGeom: THREE.BufferGeometry,
-  upperOccludedMatrix: THREE.Matrix4
-): ExcursionTables {
+  upperOccludedMatrix: THREE.Matrix4,
+  isCancelled: () => boolean,
+  onProgress?: (label: string) => void
+): Promise<ExcursionTables | null> {
+  const yieldFrame = () => new Promise<void>((r) => setTimeout(r, 0));
+
+  // Ensure BVH trees exist on both geometries
   // @ts-ignore
   if (!upperGeom.boundsTree && upperGeom.computeBoundsTree) upperGeom.computeBoundsTree();
   // @ts-ignore
   if (!lowerGeom.boundsTree && lowerGeom.computeBoundsTree) lowerGeom.computeBoundsTree();
+  if (isCancelled()) return null;
+
+  onProgress?.('Calculando guía canina...');
+  await yieldFrame();
+  if (isCancelled()) return null;
 
   const upperOccludedMatrixInv = upperOccludedMatrix.clone().invert();
-  const samplePts = sampleLowerOcclusalPoints(lowerGeom, 160);
-  const steps = 8;
+  const samplePts = sampleLowerOcclusalPoints(lowerGeom, 110);
+  const steps = 6;
 
-  const buildPath = (
+  const buildPathAsync = async (
     maxTx: number,
     maxTz: number,
     maxRx: number,
     maxRy: number,
     maxRz: number
-  ): ExcursionKeyframe[] => {
+  ): Promise<ExcursionKeyframe[] | null> => {
     const frames: ExcursionKeyframe[] = [{ tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0 }];
     let prevTy = 0;
     for (let s = 1; s <= steps; s++) {
+      if (isCancelled()) return null;
       const f = s / steps;
       const tx = maxTx * f;
       const tz = maxTz * f;
@@ -294,13 +306,24 @@ export function buildExcursionTables(
       const smoothedTy = 0.75 * ty + 0.25 * prevTy;
       prevTy = smoothedTy;
       frames.push({ tx, ty: smoothedTy, tz, rx, ry, rz });
+      await yieldFrame();
     }
     return frames;
   };
 
-  const right = buildPath(-4.2, 0.35, 0.012, 0.025, 0.02);
-  const left = buildPath(4.2, 0.35, 0.012, -0.025, -0.02);
-  const protrusive = buildPath(0, 4.8, 0.032, 0, 0);
+  const right = await buildPathAsync(-4.2, 0.35, 0.012, 0.025, 0.02);
+  if (!right || isCancelled()) return null;
+
+  const left = await buildPathAsync(4.2, 0.35, 0.012, -0.025, -0.02);
+  if (!left || isCancelled()) return null;
+
+  onProgress?.('Calculando protrusiva...');
+  const protrusive = await buildPathAsync(0, 4.8, 0.032, 0, 0);
+  if (!protrusive || isCancelled()) return null;
+
+  onProgress?.('Preparando mapa dinámico...');
+  await yieldFrame();
+  if (isCancelled()) return null;
 
   upperGeom.computeBoundingBox();
   lowerGeom.computeBoundingBox();
@@ -312,14 +335,17 @@ export function buildExcursionTables(
     upperOccludedMatrix,
     lowerWorldBox,
     true,
-    2.8
+    2.4
   );
+  await yieldFrame();
+  if (isCancelled()) return null;
+
   const lowerActiveIdx = extractActiveOcclusalIndices(
     lowerGeom,
     new THREE.Matrix4(),
     upperWorldBox,
     false,
-    2.8
+    2.4
   );
 
   return {

@@ -5,7 +5,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import * as THREE from 'three';
 import STLModel from './STLModel';
 import {
-    buildExcursionTables,
+    buildExcursionTablesAsync,
     bakeKeyframeHeatmap,
     sampleExcursionFrame,
     applyBakedKeyframeHeatmap,
@@ -178,72 +178,12 @@ const LoadedModels = forwardRef<DentalViewerRef, {
         lastBakedKeyRef.current = '';
     }, [occlusionMatrix, stls, upperTransform]);
 
-    // Silently pre-compute contact-guided trajectories & heatmaps in the background
-    // as soon as occlusion finishes (appState === 'DONE'), so clicking Lateralidades is instant!
-    useEffect(() => {
-        if (appState !== 'DONE' || isSplitView || geometries.length < 2) return;
-        let cancelled = false;
-
-        // Yield 250ms so the final MIP frame renders cleanly first
-        const startTimer = setTimeout(() => {
-            if (cancelled) return;
-
-            if (!savedMipHeatmapRef.current) {
-                const uAttr = geometries[0].attributes.contactDistance as THREE.BufferAttribute | undefined;
-                const lAttr = geometries[1].attributes.contactDistance as THREE.BufferAttribute | undefined;
-                if (uAttr && lAttr) {
-                    savedMipHeatmapRef.current = {
-                        upper: new Float32Array(uAttr.array as Float32Array),
-                        lower: new Float32Array(lAttr.array as Float32Array),
-                    };
-                }
-            }
-
-            if (!excursionTablesRef.current) {
-                const upperMat = new THREE.Matrix4().compose(
-                    new THREE.Vector3(...(upperTransform ? upperTransform.position : [0, 0, 0])),
-                    new THREE.Quaternion().setFromEuler(
-                        new THREE.Euler(...(upperTransform ? upperTransform.rotation : [0, 0, 0]))
-                    ),
-                    new THREE.Vector3(1, 1, 1)
-                );
-                if (occlusionMatrix && !isCompareMode) {
-                    const occInv = new THREE.Matrix4().fromArray(occlusionMatrix).invert();
-                    upperMat.premultiply(occInv);
-                }
-                excursionTablesRef.current = buildExcursionTables(
-                    geometries[0],
-                    geometries[1],
-                    upperMat
-                );
-            }
-
-            const tables = excursionTablesRef.current;
-            const queue = [...tables.right, ...tables.left, ...tables.protrusive];
-            let idx = 0;
-
-            const bakeNext = () => {
-                if (cancelled || idx >= queue.length) return;
-                const kf = queue[idx++];
-                if (!kf.upperDists || !kf.lowerDists) {
-                    bakeKeyframeHeatmap(geometries[0], geometries[1], tables, kf);
-                }
-                // Give the browser 20ms breathing room between keyframes so UI stays 60 FPS
-                setTimeout(bakeNext, 20);
-            };
-            setTimeout(bakeNext, 20);
-        }, 250);
-
-        return () => {
-            cancelled = true;
-            clearTimeout(startTimer);
-        };
-    }, [appState, isSplitView, geometries, occlusionMatrix, upperTransform, isCompareMode]);
-
-    // Reset animation clock on mode switch and restore MIP heatmap on motion stop
+    // Compute contact-guided trajectories & heatmaps ONLY when user clicks Lateralidades,
+    // chunked asynchronously so neither DONE nor Lateralidades ever freezes the UI!
     useEffect(() => {
         motionTimeRef.current = 0;
         lastBakedKeyRef.current = '';
+        let cancelled = false;
 
         if (jawMotionMode === 'off') {
             if (lowerMotionGroupRef.current) {
@@ -267,8 +207,66 @@ const LoadedModels = forwardRef<DentalViewerRef, {
                 lastPhaseRef.current = '';
                 onJawMotionPhase?.('');
             }
+            return;
         }
-    }, [jawMotionMode, geometries, onJawMotionPhase]);
+
+        if (appState !== 'DONE' || isSplitView || geometries.length < 2) return;
+
+        const runPrep = async () => {
+            if (!savedMipHeatmapRef.current) {
+                const uAttr = geometries[0].attributes.contactDistance as THREE.BufferAttribute | undefined;
+                const lAttr = geometries[1].attributes.contactDistance as THREE.BufferAttribute | undefined;
+                if (uAttr && lAttr) {
+                    savedMipHeatmapRef.current = {
+                        upper: new Float32Array(uAttr.array as Float32Array),
+                        lower: new Float32Array(lAttr.array as Float32Array),
+                    };
+                }
+            }
+
+            if (!excursionTablesRef.current) {
+                const upperMat = new THREE.Matrix4().compose(
+                    new THREE.Vector3(...(upperTransform ? upperTransform.position : [0, 0, 0])),
+                    new THREE.Quaternion().setFromEuler(
+                        new THREE.Euler(...(upperTransform ? upperTransform.rotation : [0, 0, 0]))
+                    ),
+                    new THREE.Vector3(1, 1, 1)
+                );
+                if (occlusionMatrix && !isCompareMode) {
+                    const occInv = new THREE.Matrix4().fromArray(occlusionMatrix).invert();
+                    upperMat.premultiply(occInv);
+                }
+
+                const built = await buildExcursionTablesAsync(
+                    geometries[0],
+                    geometries[1],
+                    upperMat,
+                    () => cancelled,
+                    (msg) => {
+                        if (!cancelled) onJawMotionPhase?.(msg);
+                    }
+                );
+                if (!built || cancelled) return;
+                excursionTablesRef.current = built;
+            }
+
+            const tables = excursionTablesRef.current;
+            const queue = [...tables.right, ...tables.left, ...tables.protrusive];
+            for (const kf of queue) {
+                if (cancelled) return;
+                if (!kf.upperDists || !kf.lowerDists) {
+                    bakeKeyframeHeatmap(geometries[0], geometries[1], tables, kf);
+                    await new Promise<void>((r) => setTimeout(r, 16));
+                }
+            }
+        };
+
+        void runPrep();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [jawMotionMode, appState, isSplitView, geometries, occlusionMatrix, upperTransform, isCompareMode, onJawMotionPhase]);
 
     // Locked 60 FPS contact-guided mandibular excursions + instant pre-baked heatmap swaps (< 0.1 ms)
     useFrame((_, delta) => {
