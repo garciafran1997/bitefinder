@@ -32,30 +32,57 @@ export interface ExcursionTables {
   upperOccludedMatrixInv: THREE.Matrix4;
 }
 
+/**
+ * Sample lower occlusal points with DENSE coverage on the anterior incisal edges & canines
+ * (critical so protrusive and canine guidance never tunnel through thin front teeth).
+ */
 function sampleLowerOcclusalPoints(
   lowerGeom: THREE.BufferGeometry,
-  maxSamples = 160
+  maxPosterior = 100,
+  maxAnterior = 130
 ): THREE.Vector3[] {
   const pos = lowerGeom.attributes.position;
   const nrm = lowerGeom.attributes.normal;
   lowerGeom.computeBoundingBox();
   const box = lowerGeom.boundingBox!;
-  const yCut = box.max.y - (box.max.y - box.min.y) * 0.45;
+  const ySpan = Math.max(box.max.y - box.min.y, 1);
+  const zSpan = Math.max(box.max.z - box.min.z, 1);
 
-  const candidates: number[] = [];
+  const yCutPost = box.max.y - ySpan * 0.45;
+  const yCutAnt = box.max.y - ySpan * 0.38;
+  const zCutAnt = box.max.z - zSpan * 0.35; // front 35% of arch = incisors + canines
+
+  const antCandidates: number[] = [];
+  const postCandidates: number[] = [];
+
   for (let i = 0; i < pos.count; i++) {
     const y = pos.getY(i);
-    if (y >= yCut && (!nrm || nrm.getY(i) > 0.15)) {
-      candidates.push(i);
+    const z = pos.getZ(i);
+    const ny = nrm ? nrm.getY(i) : 1;
+    const nz = nrm ? nrm.getZ(i) : 0;
+
+    if (z >= zCutAnt && y >= yCutAnt && (ny > 0.05 || nz > 0.25)) {
+      // Include both incisal edge (+Y) and labial edge (+Z) of lower front teeth
+      antCandidates.push(i);
+    } else if (y >= yCutPost && ny > 0.15) {
+      postCandidates.push(i);
     }
   }
 
-  const step = Math.max(1, Math.floor(candidates.length / maxSamples));
   const pts: THREE.Vector3[] = [];
-  for (let k = 0; k < candidates.length && pts.length < maxSamples; k += step) {
-    const idx = candidates[k];
+
+  const stepAnt = Math.max(1, Math.floor(antCandidates.length / maxAnterior));
+  for (let k = 0; k < antCandidates.length && pts.length < maxAnterior; k += stepAnt) {
+    const idx = antCandidates[k];
     pts.push(new THREE.Vector3(pos.getX(idx), pos.getY(idx), pos.getZ(idx)));
   }
+
+  const stepPost = Math.max(1, Math.floor(postCandidates.length / maxPosterior));
+  for (let k = 0; k < postCandidates.length && pts.length < maxAnterior + maxPosterior; k += stepPost) {
+    const idx = postCandidates[k];
+    pts.push(new THREE.Vector3(pos.getX(idx), pos.getY(idx), pos.getZ(idx)));
+  }
+
   return pts;
 }
 
@@ -156,28 +183,40 @@ function solveContactHeight(
   rx: number,
   ry: number,
   rz: number,
-  prevTy: number
+  prevTy: number,
+  preventUpwardJump = false
 ): number {
   const mat = new THREE.Matrix4();
   const quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz));
   const scale = new THREE.Vector3(1, 1, 1);
-  const targetSigned = -0.04;
+  // Zero-penetration contact target (+0.04 mm clearance so front teeth glide on surface, never through)
+  const targetSigned = 0.04;
 
-  let lo = Math.min(prevTy - 4.0, -5.5);
-  let hi = Math.max(prevTy + 2.0, 1.2);
+  // Anti-tunneling: search downward first from prevTy so lower incisors ride down the palatal slope
+  // instead of jumping through the thin upper incisal wall.
+  let hi = preventUpwardJump ? Math.min(prevTy + 0.15, 0.2) : Math.max(prevTy + 1.2, 0.6);
+  let lo = Math.max(-7.5, prevTy - 3.5);
 
-  for (let iter = 0; iter < 8; iter++) {
+  // If even at `lo` it's still penetrating, lower `lo` further until clear
+  mat.compose(new THREE.Vector3(tx, lo, tz), quat, scale);
+  if (measureMinSignedDistance(samplePts, upperGeom, upperToWorldInv, mat) < targetSigned) {
+    lo = Math.max(-9.0, lo - 2.5);
+  }
+
+  for (let iter = 0; iter < 9; iter++) {
     const mid = 0.5 * (lo + hi);
     mat.compose(new THREE.Vector3(tx, mid, tz), quat, scale);
     const minSigned = measureMinSignedDistance(samplePts, upperGeom, upperToWorldInv, mat);
     if (minSigned < targetSigned) {
+      // Penetrating -> move lower jaw DOWN (more negative Y)
       hi = mid;
     } else {
+      // Clear -> move lower jaw UP toward contact
       lo = mid;
     }
   }
 
-  return Math.max(-5.5, Math.min(0.6, 0.5 * (lo + hi)));
+  return Math.max(-8.0, Math.min(0.4, 0.5 * (lo + hi)));
 }
 
 /**
@@ -272,15 +311,16 @@ export async function buildExcursionTablesAsync(
   if (isCancelled()) return null;
 
   const upperOccludedMatrixInv = upperOccludedMatrix.clone().invert();
-  const samplePts = sampleLowerOcclusalPoints(lowerGeom, 110);
-  const steps = 6;
+  const samplePts = sampleLowerOcclusalPoints(lowerGeom, 100, 130);
 
   const buildPathAsync = async (
     maxTx: number,
     maxTz: number,
     maxRx: number,
     maxRy: number,
-    maxRz: number
+    maxRz: number,
+    steps: number,
+    preventUpwardJump: boolean
   ): Promise<ExcursionKeyframe[] | null> => {
     const frames: ExcursionKeyframe[] = [{ tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0 }];
     let prevTy = 0;
@@ -301,24 +341,28 @@ export async function buildExcursionTablesAsync(
         rx,
         ry,
         rz,
-        prevTy
+        prevTy,
+        preventUpwardJump
       );
-      const smoothedTy = 0.75 * ty + 0.25 * prevTy;
-      prevTy = smoothedTy;
-      frames.push({ tx, ty: smoothedTy, tz, rx, ry, rz });
+      // For protrusive, never smooth upward into the upper incisors; stay at or below solved contact
+      const finalTy = preventUpwardJump ? Math.min(ty, prevTy) : 0.8 * ty + 0.2 * prevTy;
+      prevTy = finalTy;
+      frames.push({ tx, ty: finalTy, tz, rx, ry, rz });
       await yieldFrame();
     }
     return frames;
   };
 
-  const right = await buildPathAsync(-4.2, 0.35, 0.012, 0.025, 0.02);
+  const right = await buildPathAsync(-4.0, 0.3, 0.012, 0.025, 0.02, 6, false);
   if (!right || isCancelled()) return null;
 
-  const left = await buildPathAsync(4.2, 0.35, 0.012, -0.025, -0.02);
+  const left = await buildPathAsync(4.0, 0.3, 0.012, -0.025, -0.02, 6, false);
   if (!left || isCancelled()) return null;
 
   onProgress?.('Calculando protrusiva...');
-  const protrusive = await buildPathAsync(0, 4.8, 0.032, 0, 0);
+  // Protrusive uses smaller forward steps (10 steps up to 3.6mm) + anti-tunneling downward glide
+  // so lower incisors ride cleanly down the upper palatal slope to edge-to-edge without penetrating!
+  const protrusive = await buildPathAsync(0, 3.6, 0.035, 0, 0, 10, true);
   if (!protrusive || isCancelled()) return null;
 
   onProgress?.('Preparando mapa dinámico...');
