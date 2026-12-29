@@ -35,8 +35,9 @@ function CameraHandler({ isSplitView }: { isSplitView: boolean }) {
 
     useEffect(() => {
         if (isSplitView) {
-            camera.position.set(0, 150, 0);
-            camera.up.set(0, 0, -1);
+            // BiteFinder-style Split View: front-facing camera looking straight at both open arches (Before | After)
+            camera.position.set(0, 0, 215);
+            camera.up.set(0, 1, 0);
             camera.lookAt(0, 0, 0);
             if (controls) (controls as any).update();
         } else {
@@ -162,6 +163,16 @@ const LoadedModels = forwardRef<DentalViewerRef, {
         const center = new THREE.Vector3();
         box.getCenter(center);
         return [-center.x, -center.y, -center.z] as [number, number, number];
+    }, [geometries, refreshKey]);
+
+    // Per-arch centering offsets so Split View lays both arches on the exact same plane
+    const archOffsets = useMemo(() => {
+        return geometries.map((geom) => {
+            geom.computeBoundingBox();
+            const c = new THREE.Vector3();
+            geom.boundingBox?.getCenter(c);
+            return [-c.x, -c.y, -c.z] as [number, number, number];
+        });
     }, [geometries, refreshKey]);
 
     useImperativeHandle(ref, () => ({
@@ -344,23 +355,80 @@ const LoadedModels = forwardRef<DentalViewerRef, {
     return (
         <>
             <group ref={orientGroupRef}>
-                <group position={groupOffset}>
-                    {geometries.map((geometry, i) => {
-                        const isLower = i === 1;
-                        const jawMargin = jawOpen * 0.2;
+                {isSplitView && geometries.length >= 2 ? (
+                    /* BiteFinder-style Split View:
+                       Left column = Before (clean) | Right column = After (with contact heatmap)
+                       Top row = Upper arch open (incisors UP) | Bottom row = Lower arch open (incisors DOWN) */
+                    <group>
+                        {/* LEFT COLUMN — ANTES (Before, without heatmap) */}
+                        <group position={[-46, 32, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+                            <group position={archOffsets[0] ?? groupOffset}>
+                                <STLModel
+                                    key={`${stls[0]}-split-before`}
+                                    geometry={geometries[0]}
+                                    position={[0, 0, 0]}
+                                    rotation={[0, 0, 0]}
+                                    appState={appState}
+                                    isUpperJaw={true}
+                                    brushSize={brushSize}
+                                    forceHideHeatmap={true}
+                                />
+                            </group>
+                        </group>
+                        <group position={[-46, -32, 0]} rotation={[Math.PI / 2, 0, 0]}>
+                            <group position={archOffsets[1] ?? groupOffset}>
+                                <STLModel
+                                    key={`${stls[1]}-split-before`}
+                                    geometry={geometries[1]}
+                                    position={[0, 0, 0]}
+                                    rotation={[0, 0, 0]}
+                                    appState={appState}
+                                    isUpperJaw={false}
+                                    brushSize={brushSize}
+                                    forceHideHeatmap={true}
+                                />
+                            </group>
+                        </group>
 
-                        let position: [number, number, number] = [0, 0, 0];
-                        let rotation: [number, number, number] = [0, 0, 0];
+                        {/* RIGHT COLUMN — DESPUÉS (After, with contact heatmap) */}
+                        <group position={[46, 32, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+                            <group position={archOffsets[0] ?? groupOffset}>
+                                <STLModel
+                                    key={`${stls[0]}-split-after`}
+                                    geometry={geometries[0]}
+                                    position={[0, 0, 0]}
+                                    rotation={[0, 0, 0]}
+                                    appState={appState}
+                                    isUpperJaw={true}
+                                    brushSize={brushSize}
+                                    forceHideHeatmap={false}
+                                />
+                            </group>
+                        </group>
+                        <group position={[46, -32, 0]} rotation={[Math.PI / 2, 0, 0]}>
+                            <group position={archOffsets[1] ?? groupOffset}>
+                                <STLModel
+                                    key={`${stls[1]}-split-after`}
+                                    geometry={geometries[1]}
+                                    position={[0, 0, 0]}
+                                    rotation={[0, 0, 0]}
+                                    appState={appState}
+                                    isUpperJaw={false}
+                                    brushSize={brushSize}
+                                    forceHideHeatmap={false}
+                                />
+                            </group>
+                        </group>
+                    </group>
+                ) : (
+                    <group position={groupOffset}>
+                        {geometries.map((geometry, i) => {
+                            const isLower = i === 1;
+                            const jawMargin = jawOpen * 0.2;
 
-                        if (isSplitView) {
-                            if (isLower) {
-                                position = [35, 0, 0];
-                                rotation = [0, 0, 0];
-                            } else {
-                                position = [-35, 0, 0];
-                                rotation = [Math.PI, 0, 0];
-                            }
-                        } else {
+                            let position: [number, number, number] = [0, 0, 0];
+                            let rotation: [number, number, number] = [0, 0, 0];
+
                             if (isLower) {
                                 position = [0, -jawMargin, 0];
                                 rotation = [0, 0, 0];
@@ -388,38 +456,38 @@ const LoadedModels = forwardRef<DentalViewerRef, {
                                 position = [pos.x, pos.y, pos.z];
                                 rotation = [euler.x, euler.y, euler.z];
                             }
-                        }
 
-                        if (!isLower) {
-                            // Upper jaw with optional TransformControls
+                            if (!isLower) {
+                                // Upper jaw with optional TransformControls
+                                return (
+                                    <UpperJawWithTransform
+                                        key={stls[i]}
+                                        geometry={geometry}
+                                        position={position}
+                                        rotation={rotation}
+                                        appState={appState}
+                                        brushSize={brushSize}
+                                        onTransformChange={onUpperTransformChange}
+                                        stlUrl={stls[i]}
+                                        transformMode={transformMode}
+                                    />
+                                );
+                            }
+
                             return (
-                                <UpperJawWithTransform
+                                <STLModel
                                     key={stls[i]}
                                     geometry={geometry}
                                     position={position}
                                     rotation={rotation}
                                     appState={appState}
+                                    isUpperJaw={false}
                                     brushSize={brushSize}
-                                    onTransformChange={onUpperTransformChange}
-                                    stlUrl={stls[i]}
-                                    transformMode={transformMode}
                                 />
                             );
-                        }
-
-                        return (
-                            <STLModel
-                                key={stls[i]}
-                                geometry={geometry}
-                                position={position}
-                                rotation={rotation}
-                                appState={appState}
-                                isUpperJaw={false}
-                                brushSize={brushSize}
-                            />
-                        );
-                    })}
-                </group>
+                        })}
+                    </group>
+                )}
 
             </group>
 

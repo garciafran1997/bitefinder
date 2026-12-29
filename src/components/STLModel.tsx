@@ -22,6 +22,7 @@ interface STLModelProps {
     appState: AppState;
     isUpperJaw: boolean;
     brushSize?: number;
+    forceHideHeatmap?: boolean;
 }
 
 export default function STLModel({
@@ -31,6 +32,7 @@ export default function STLModel({
     appState,
     isUpperJaw,
     brushSize = 5,
+    forceHideHeatmap = false,
 }: STLModelProps) {
     const meshRef = useRef<THREE.Mesh>(null);
     const cursorRef = useRef<THREE.Mesh>(null);
@@ -55,10 +57,10 @@ export default function STLModel({
 
     // Update uniforms based on app state
     useEffect(() => {
-        uniforms.uShowHeatmap.value = (appState === 'DONE') ? 1.0 : 0.0;
+        uniforms.uShowHeatmap.value = (appState === 'DONE' && !forceHideHeatmap) ? 1.0 : 0.0;
         uniforms.uShowOcclusal.value = (appState === 'PRE_ALIGN') ? 1.0 : 0.0;
         uniforms.uShowPainted.value = (appState === 'PAINTING' || appState === 'PRE_ALIGN') ? 1.0 : 0.0;
-    }, [appState, uniforms]);
+    }, [appState, forceHideHeatmap, uniforms]);
 
     // Build BVH and initialize vertex attributes
     useEffect(() => {

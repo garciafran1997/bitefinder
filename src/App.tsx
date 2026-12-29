@@ -631,8 +631,34 @@ function App() {
             />
           )}
 
+          {/* Split View Before / After header labels */}
+          {isSplitView && stls.length >= 2 && (
+            <div
+              style={{
+                position: 'absolute',
+                top: '18px',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: '6px',
+                pointerEvents: 'none',
+                zIndex: 15,
+              }}
+            >
+              <span style={{ fontSize: '0.75rem', color: '#94a3b8', letterSpacing: '0.04em' }}>
+                ⇄ Evaluación Oclusal
+              </span>
+              <div style={{ display: 'flex', gap: '72px', fontSize: '0.85rem', fontWeight: 600 }}>
+                <span style={{ color: '#cbd5e1' }}>↙ Antes</span>
+                <span style={{ color: '#f472b6' }}>Después ↘</span>
+              </div>
+            </div>
+          )}
+
           {/* Heatmap Legend */}
-          {appState === 'DONE' && showHeatmap && <HeatmapLegend />}
+          {appState === 'DONE' && showHeatmap && !isSplitView && <HeatmapLegend />}
 
           {stls.length === 0 && (
             <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', textAlign: 'center', pointerEvents: 'none' }}>
