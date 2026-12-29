@@ -127,74 +127,11 @@ function App() {
 
   const runClipping = useCallback(async () => {
     setSolverStatus('Recortando Malla...');
-
-    const clipJaw = async (isUpper: boolean) => {
-      const geoms = viewerRef.current?.getGeometries();
-      const geom = isUpper ? geoms?.upper : geoms?.lower;
-      if (!geom) return false;
-
-      const paintedAttr = geom.attributes.paintedFlag;
-      if (!paintedAttr) return false;
-
-      const maskArray = paintedAttr.array as Float32Array;
-      const mask = new Uint8Array(maskArray.length);
-      let hasPainted = false;
-      for (let i = 0; i < maskArray.length; i++) {
-        if (maskArray[i] > 0.5) {
-          mask[i] = 1;
-          hasPainted = true;
-        }
-      }
-
-      if (!hasPainted) return false;
-
-      const positions = geom.attributes.position.array as Float32Array;
-      const indices = geom.index ? (geom.index.array as Uint32Array) : new Uint32Array(positions.length / 3).map((_, i) => i);
-
-      const MeshWorker = (await import('./engine/meshWorker?worker')).default;
-      const meshWorker = new MeshWorker();
-
-      const result = await new Promise<{ positions: Float32Array, indices: Uint32Array }>((resolve, reject) => {
-        meshWorker.onmessage = (e) => {
-          const { type, positions: resPos, indices: resInd, error } = e.data;
-          if (type === 'completed') resolve({ positions: resPos, indices: resInd });
-          else if (type === 'error') reject(new Error(error));
-        };
-        meshWorker.onerror = reject;
-
-        meshWorker.postMessage({
-          type: 'CLIP',
-          positions,
-          indices,
-          paintedMask: mask
-        });
-      });
-
-      const vertexCount = result.positions.length / 3;
-      geom.setAttribute('position', new THREE.BufferAttribute(result.positions, 3));
-      geom.setIndex(new THREE.BufferAttribute(result.indices, 1));
-
-      // Re-initialize attribute buffers for the new vertex count
-      geom.setAttribute('paintedFlag', new THREE.BufferAttribute(new Float32Array(vertexCount), 1));
-      geom.setAttribute('occlusalFlag', new THREE.BufferAttribute(new Float32Array(vertexCount), 1));
-      geom.setAttribute('contactDistance', new THREE.BufferAttribute(new Float32Array(vertexCount).fill(999.0), 1));
-
-      geom.computeVertexNormals();
-      geom.attributes.position.needsUpdate = true;
-      if (geom.index) geom.index.needsUpdate = true;
-
-      // Rebuild the Raycasting BVH tree because the mesh topology changed drastically
-      // @ts-ignore
-      if (geom.boundsTree && geom.disposeBoundsTree) geom.disposeBoundsTree();
-      // @ts-ignore
-      if (geom.computeBoundsTree) geom.computeBoundsTree();
-
-      return true;
-    };
-
     try {
-      await clipJaw(true);
-      await clipJaw(false);
+      const clipped = viewerRef.current?.clipPaintedAreas() ?? false;
+      if (!clipped) {
+        alert('Primero pinta con Clic Derecho la zona que quieres recortar (Shift + Clic Derecho para borrar).');
+      }
     } catch (e) {
       console.error('Clipping error:', e);
       alert('Error al recortar la malla.');

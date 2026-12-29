@@ -11,6 +11,7 @@ export interface DentalViewerRef {
     bakeOrientation: () => void;
     getGeometries: () => { upper: THREE.BufferGeometry; lower: THREE.BufferGeometry } | null;
     updateHeatmaps: (upper: Float32Array, lower: Float32Array) => void;
+    clipPaintedAreas: () => boolean;
 }
 
 interface DentalViewer3DProps {
@@ -235,6 +236,108 @@ const LoadedModels = forwardRef<DentalViewerRef, {
 
             lower.setAttribute('contactDistance', new THREE.BufferAttribute(lowerDist, 1));
             lower.attributes.contactDistance.needsUpdate = true;
+        },
+        clipPaintedAreas: () => {
+            let clippedAny = false;
+
+            for (const geom of geometries) {
+                const paintedAttr = geom.attributes.paintedFlag as THREE.BufferAttribute | undefined;
+                const posAttr = geom.attributes.position as THREE.BufferAttribute | undefined;
+                if (!paintedAttr || !posAttr) continue;
+
+                const mask = paintedAttr.array as Float32Array;
+                let hasPainted = false;
+                for (let i = 0; i < mask.length; i++) {
+                    if (mask[i] > 0.5) {
+                        hasPainted = true;
+                        break;
+                    }
+                }
+                if (!hasPainted) continue;
+
+                const posArr = posAttr.array as Float32Array;
+                const normAttr = geom.attributes.normal as THREE.BufferAttribute | undefined;
+                const normArr = normAttr ? (normAttr.array as Float32Array) : null;
+
+                // Filter out triangles that touch any painted vertex
+                const keptPositions: number[] = [];
+                const keptNormals: number[] = [];
+
+                if (geom.index) {
+                    const idxArr = geom.index.array;
+                    for (let i = 0; i < idxArr.length; i += 3) {
+                        const a = idxArr[i];
+                        const b = idxArr[i + 1];
+                        const c = idxArr[i + 2];
+                        if (mask[a] <= 0.5 && mask[b] <= 0.5 && mask[c] <= 0.5) {
+                            keptPositions.push(
+                                posArr[a * 3], posArr[a * 3 + 1], posArr[a * 3 + 2],
+                                posArr[b * 3], posArr[b * 3 + 1], posArr[b * 3 + 2],
+                                posArr[c * 3], posArr[c * 3 + 1], posArr[c * 3 + 2]
+                            );
+                            if (normArr) {
+                                keptNormals.push(
+                                    normArr[a * 3], normArr[a * 3 + 1], normArr[a * 3 + 2],
+                                    normArr[b * 3], normArr[b * 3 + 1], normArr[b * 3 + 2],
+                                    normArr[c * 3], normArr[c * 3 + 1], normArr[c * 3 + 2]
+                                );
+                            }
+                        }
+                    }
+                    geom.setIndex(null);
+                } else {
+                    const vertCount = posAttr.count;
+                    for (let i = 0; i + 2 < vertCount; i += 3) {
+                        if (mask[i] <= 0.5 && mask[i + 1] <= 0.5 && mask[i + 2] <= 0.5) {
+                            const i0 = i * 3;
+                            keptPositions.push(
+                                posArr[i0], posArr[i0 + 1], posArr[i0 + 2],
+                                posArr[i0 + 3], posArr[i0 + 4], posArr[i0 + 5],
+                                posArr[i0 + 6], posArr[i0 + 7], posArr[i0 + 8]
+                            );
+                            if (normArr) {
+                                keptNormals.push(
+                                    normArr[i0], normArr[i0 + 1], normArr[i0 + 2],
+                                    normArr[i0 + 3], normArr[i0 + 4], normArr[i0 + 5],
+                                    normArr[i0 + 6], normArr[i0 + 7], normArr[i0 + 8]
+                                );
+                            }
+                        }
+                    }
+                }
+
+                const newVertCount = keptPositions.length / 3;
+                if (newVertCount === 0) continue;
+
+                geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(keptPositions), 3));
+                geom.attributes.position.needsUpdate = true;
+                if (keptNormals.length === keptPositions.length) {
+                    geom.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(keptNormals), 3));
+                    geom.attributes.normal.needsUpdate = true;
+                } else {
+                    geom.computeVertexNormals();
+                }
+
+                geom.setAttribute('paintedFlag', new THREE.BufferAttribute(new Float32Array(newVertCount), 1));
+                geom.setAttribute('occlusalFlag', new THREE.BufferAttribute(new Float32Array(newVertCount), 1));
+                geom.setAttribute('contactDistance', new THREE.BufferAttribute(new Float32Array(newVertCount).fill(999.0), 1));
+                geom.attributes.paintedFlag.needsUpdate = true;
+                geom.attributes.occlusalFlag.needsUpdate = true;
+                geom.attributes.contactDistance.needsUpdate = true;
+
+                geom.computeBoundingBox();
+                geom.computeBoundingSphere();
+
+                // Rebuild BVH on the real rendered geometry
+                // @ts-ignore
+                if (geom.boundsTree && geom.disposeBoundsTree) geom.disposeBoundsTree();
+                // @ts-ignore
+                if (geom.computeBoundsTree) geom.computeBoundsTree();
+
+                clippedAny = true;
+            }
+
+            return clippedAny;
         }
     }), [geometries, groupOffset]);
 
