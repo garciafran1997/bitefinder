@@ -652,11 +652,15 @@ function App() {
               }}
             >
               <span style={{ fontSize: '0.75rem', color: '#94a3b8', letterSpacing: '0.04em' }}>
-                ⇄ Evaluación Oclusal
+                {jawMotionMode !== 'off' && jawMotionPhase
+                  ? `⇄ Lateralidades en vivo · ${jawMotionPhase}`
+                  : '⇄ Evaluación Oclusal'}
               </span>
               <div style={{ display: 'flex', gap: '72px', fontSize: '0.85rem', fontWeight: 600 }}>
                 <span style={{ color: '#cbd5e1' }}>↙ Antes</span>
-                <span style={{ color: '#f472b6' }}>Después ↘</span>
+                <span style={{ color: jawMotionMode !== 'off' ? '#4ade80' : '#f472b6' }}>
+                  {jawMotionMode !== 'off' ? 'Contactos Dinámicos ↘' : 'Después ↘'}
+                </span>
               </div>
             </div>
           )}
@@ -717,10 +721,10 @@ function App() {
                 style={{
                   padding: '4px 12px',
                   fontSize: '0.78rem',
-                  opacity: appState === 'DONE' && !isSplitView ? 1 : 0.45,
-                  cursor: appState === 'DONE' && !isSplitView ? 'pointer' : 'not-allowed',
+                  opacity: appState === 'DONE' ? 1 : 0.45,
+                  cursor: appState === 'DONE' ? 'pointer' : 'not-allowed',
                 }}
-                disabled={appState !== 'DONE' || isSplitView}
+                disabled={appState !== 'DONE'}
                 onClick={() => {
                   setJawOpen(0);
                   setJawMotionMode((prev) => (prev === 'off' ? 'auto' : 'off'));
@@ -730,7 +734,7 @@ function App() {
                 {jawMotionMode !== 'off' ? '⏹ Detener Lateralidades' : '▶ Lateralidades'}
               </button>
 
-              {appState === 'DONE' && !isSplitView && jawMotionMode !== 'off' && (
+              {appState === 'DONE' && jawMotionMode !== 'off' && (
                 <>
                   {(
                     [

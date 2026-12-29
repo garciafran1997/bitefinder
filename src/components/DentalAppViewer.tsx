@@ -210,7 +210,7 @@ const LoadedModels = forwardRef<DentalViewerRef, {
             return;
         }
 
-        if (appState !== 'DONE' || isSplitView || geometries.length < 2) return;
+        if (appState !== 'DONE' || geometries.length < 2) return;
 
         const runPrep = async () => {
             if (!savedMipHeatmapRef.current) {
@@ -266,15 +266,14 @@ const LoadedModels = forwardRef<DentalViewerRef, {
         return () => {
             cancelled = true;
         };
-    }, [jawMotionMode, appState, isSplitView, geometries, occlusionMatrix, upperTransform, isCompareMode, onJawMotionPhase]);
+    }, [jawMotionMode, appState, geometries, occlusionMatrix, upperTransform, isCompareMode, onJawMotionPhase]);
 
-    // Locked 60 FPS contact-guided mandibular excursions + instant pre-baked heatmap swaps (< 0.1 ms)
+    // Locked 60 FPS contact-guided mandibular excursions + live heatmap (works in BOTH 3D & Split View!)
     useFrame((_, delta) => {
         const grp = lowerMotionGroupRef.current;
-        if (!grp) return;
 
-        if (jawMotionMode === 'off' || appState !== 'DONE' || isSplitView) {
-            if (grp.position.lengthSq() > 0 || grp.rotation.x !== 0 || grp.rotation.y !== 0 || grp.rotation.z !== 0) {
+        if (jawMotionMode === 'off' || appState !== 'DONE') {
+            if (grp && (grp.position.lengthSq() > 0 || grp.rotation.x !== 0 || grp.rotation.y !== 0 || grp.rotation.z !== 0)) {
                 grp.position.set(0, 0, 0);
                 grp.rotation.set(0, 0, 0);
             }
@@ -321,8 +320,13 @@ const LoadedModels = forwardRef<DentalViewerRef, {
                     : tables.protrusive;
 
         const { frame, nearestIdx } = sampleExcursionFrame(table, u);
-        grp.position.set(frame.tx, frame.ty, frame.tz);
-        grp.rotation.set(frame.rx, frame.ry, frame.rz);
+
+        // Move the lower jaw mesh when in normal 3D view; in Split View keep arches laid open
+        // while still updating their live dynamic contact heatmap!
+        if (grp && !isSplitView) {
+            grp.position.set(frame.tx, frame.ty, frame.tz);
+            grp.rotation.set(frame.rx, frame.ry, frame.rz);
+        }
 
         // Apply pre-baked keyframe heatmap only when keyframe changes (< 0.1 ms, zero stutter!)
         const key = `${activePhase}_${nearestIdx}`;
