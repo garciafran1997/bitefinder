@@ -1,11 +1,12 @@
 import { Suspense, useEffect, useMemo, useRef, forwardRef, useImperativeHandle, useState } from 'react';
-import { Canvas, useLoader, useThree } from '@react-three/fiber';
+import { Canvas, useFrame, useLoader, useThree } from '@react-three/fiber';
 import { OrbitControls, Environment, Html, TransformControls as DreiTransformControls } from '@react-three/drei';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import * as THREE from 'three';
 import STLModel from './STLModel';
 
 type AppState = 'IDLE' | 'POSITIONING' | 'ORIENTING' | 'PAINTING' | 'PRE_ALIGN' | 'SOLVING' | 'DONE';
+export type JawMotionMode = 'off' | 'auto' | 'right' | 'left' | 'protrusive';
 
 export interface DentalViewerRef {
     bakeOrientation: () => void;
@@ -28,6 +29,8 @@ interface DentalViewer3DProps {
     isCompareMode?: boolean;
     printableGeoms?: { upper: THREE.BufferGeometry | null, lower: THREE.BufferGeometry | null };
     showPrintable?: boolean;
+    jawMotionMode?: JawMotionMode;
+    onJawMotionPhase?: (phaseLabel: string) => void;
 }
 
 function CameraHandler({ isSplitView }: { isSplitView: boolean }) {
@@ -135,6 +138,8 @@ const LoadedModels = forwardRef<DentalViewerRef, {
     brushSize?: number;
     transformMode?: 'translate' | 'rotate';
     isCompareMode?: boolean;
+    jawMotionMode?: JawMotionMode;
+    onJawMotionPhase?: (phaseLabel: string) => void;
 }>(({
     stls,
     jawOpen,
@@ -146,10 +151,94 @@ const LoadedModels = forwardRef<DentalViewerRef, {
     brushSize = 5,
     transformMode,
     isCompareMode = false,
+    jawMotionMode = 'off',
+    onJawMotionPhase,
 }, ref) => {
     const geometries = useLoader(STLLoader, stls);
     const [refreshKey, setRefreshKey] = useState(0);
     const orientGroupRef = useRef<THREE.Group>(null);
+    const lowerMotionGroupRef = useRef<THREE.Group>(null);
+    const motionTimeRef = useRef(0);
+    const lastPhaseRef = useRef('');
+
+    // Reset animation clock whenever jawMotionMode changes
+    useEffect(() => {
+        motionTimeRef.current = 0;
+        if (jawMotionMode === 'off') {
+            if (lowerMotionGroupRef.current) {
+                lowerMotionGroupRef.current.position.set(0, 0, 0);
+                lowerMotionGroupRef.current.rotation.set(0, 0, 0);
+            }
+            if (lastPhaseRef.current !== '') {
+                lastPhaseRef.current = '';
+                onJawMotionPhase?.('');
+            }
+        }
+    }, [jawMotionMode, onJawMotionPhase]);
+
+    // Smooth 60 FPS mandibular excursion animation (Canine Guidance Right/Left + Protrusive)
+    useFrame((_, delta) => {
+        const grp = lowerMotionGroupRef.current;
+        if (!grp) return;
+
+        if (jawMotionMode === 'off' || appState !== 'DONE' || isSplitView) {
+            if (grp.position.lengthSq() > 0 || grp.rotation.x !== 0 || grp.rotation.y !== 0 || grp.rotation.z !== 0) {
+                grp.position.set(0, 0, 0);
+                grp.rotation.set(0, 0, 0);
+            }
+            return;
+        }
+
+        motionTimeRef.current += Math.min(delta, 0.05);
+        const phaseDuration = 3.2; // seconds per excursion (out + back to MIP)
+
+        let activePhase: 'right' | 'left' | 'protrusive';
+        let localT: number;
+
+        if (jawMotionMode === 'auto') {
+            const totalCycle = phaseDuration * 3;
+            const cyc = motionTimeRef.current % totalCycle;
+            if (cyc < phaseDuration) {
+                activePhase = 'right';
+                localT = cyc / phaseDuration;
+            } else if (cyc < phaseDuration * 2) {
+                activePhase = 'left';
+                localT = (cyc - phaseDuration) / phaseDuration;
+            } else {
+                activePhase = 'protrusive';
+                localT = (cyc - phaseDuration * 2) / phaseDuration;
+            }
+        } else {
+            activePhase = jawMotionMode;
+            localT = (motionTimeRef.current % phaseDuration) / phaseDuration;
+        }
+
+        // Smooth ease-in-out curve: 0 -> 1 -> 0 (glides from MIP to edge-to-edge and back)
+        const ease = 0.5 * (1 - Math.cos(localT * Math.PI * 2));
+
+        let label = '';
+        if (activePhase === 'right') {
+            // Guía Canina Derecha: lateral shift right (-X) + canine disclusion drop (-Y) + Bennett yaw/roll
+            label = 'Guía Canina Derecha';
+            grp.position.set(-3.8 * ease, -1.6 * ease, 0.4 * ease);
+            grp.rotation.set(0.015 * ease, 0.03 * ease, 0.025 * ease);
+        } else if (activePhase === 'left') {
+            // Guía Canina Izquierda: lateral shift left (+X) + canine disclusion drop (-Y) + Bennett yaw/roll
+            label = 'Guía Canina Izquierda';
+            grp.position.set(3.8 * ease, -1.6 * ease, 0.4 * ease);
+            grp.rotation.set(0.015 * ease, -0.03 * ease, -0.025 * ease);
+        } else {
+            // Protrusiva (Guía Incisal): forward glide (+Z) + Christensen posterior opening (-Y, +Rx)
+            label = 'Protrusiva (Guía Incisal)';
+            grp.position.set(0, -2.1 * ease, 4.4 * ease);
+            grp.rotation.set(0.038 * ease, 0, 0);
+        }
+
+        if (label !== lastPhaseRef.current) {
+            lastPhaseRef.current = label;
+            onJawMotionPhase?.(label);
+        }
+    });
 
     // Compute centering offset once based on initial geometries
     const groupOffset = useMemo(() => {
@@ -475,15 +564,16 @@ const LoadedModels = forwardRef<DentalViewerRef, {
                             }
 
                             return (
-                                <STLModel
-                                    key={stls[i]}
-                                    geometry={geometry}
-                                    position={position}
-                                    rotation={rotation}
-                                    appState={appState}
-                                    isUpperJaw={false}
-                                    brushSize={brushSize}
-                                />
+                                <group key={stls[i]} ref={lowerMotionGroupRef}>
+                                    <STLModel
+                                        geometry={geometry}
+                                        position={position}
+                                        rotation={rotation}
+                                        appState={appState}
+                                        isUpperJaw={false}
+                                        brushSize={brushSize}
+                                    />
+                                </group>
                             );
                         })}
                     </group>
@@ -514,6 +604,8 @@ const DentalAppViewer = forwardRef<DentalViewerRef, DentalViewer3DProps>(({
     brushSize,
     transformMode = 'translate',
     isCompareMode = false,
+    jawMotionMode = 'off',
+    onJawMotionPhase,
 }, ref) => {
     const hasStls = stls.length > 0;
 
@@ -579,6 +671,8 @@ const DentalAppViewer = forwardRef<DentalViewerRef, DentalViewer3DProps>(({
                         brushSize={brushSize}
                         transformMode={transformMode}
                         isCompareMode={isCompareMode}
+                        jawMotionMode={jawMotionMode}
+                        onJawMotionPhase={onJawMotionPhase}
                     />
                 </Suspense>
             ) : null}

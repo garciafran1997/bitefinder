@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import './index.css';
-import DentalAppViewer, { type DentalViewerRef } from './components/DentalAppViewer';
+import DentalAppViewer, { type DentalViewerRef, type JawMotionMode } from './components/DentalAppViewer';
 import UploadScreen from './components/UploadScreen';
 import ProcessingOverlay from './components/ProcessingOverlay';
 import HeatmapLegend from './components/HeatmapLegend';
@@ -29,6 +29,8 @@ function App() {
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [isSplitView, setIsSplitView] = useState(false);
   const [isCompareMode, setIsCompareMode] = useState(false);
+  const [jawMotionMode, setJawMotionMode] = useState<JawMotionMode>('off');
+  const [jawMotionPhase, setJawMotionPhase] = useState('');
 
   // Positioning Mode (Translation/Rotation toggle)
   const [transformMode, setTransformMode] = useState<'translate' | 'rotate'>('translate');
@@ -600,6 +602,8 @@ function App() {
             brushSize={brushSize}
             transformMode={transformMode}
             isCompareMode={isCompareMode}
+            jawMotionMode={jawMotionMode}
+            onJawMotionPhase={setJawMotionPhase}
           />
 
 
@@ -705,7 +709,63 @@ function App() {
         </div>
 
         <div className="bottom-controls">
-          <div className="playback-panel">
+          <div className="playback-panel" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '8px' }}>
+            {/* Botón Lateralidades (Guía Canina + Protrusiva automática) encima de Apertura Manual */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                className={jawMotionMode !== 'off' ? 'btn-accent' : 'btn-secondary'}
+                style={{
+                  padding: '4px 12px',
+                  fontSize: '0.78rem',
+                  opacity: appState === 'DONE' && !isSplitView ? 1 : 0.45,
+                  cursor: appState === 'DONE' && !isSplitView ? 'pointer' : 'not-allowed',
+                }}
+                disabled={appState !== 'DONE' || isSplitView}
+                onClick={() => {
+                  setJawOpen(0);
+                  setJawMotionMode((prev) => (prev === 'off' ? 'auto' : 'off'));
+                }}
+                title="Ejecutar lateralidades (Guía Canina Der/Izq y Protrusiva) automáticamente"
+              >
+                {jawMotionMode !== 'off' ? '⏹ Detener Lateralidades' : '▶ Lateralidades'}
+              </button>
+
+              {appState === 'DONE' && !isSplitView && jawMotionMode !== 'off' && (
+                <>
+                  {(
+                    [
+                      ['auto', 'Auto'],
+                      ['right', 'Canina Der.'],
+                      ['left', 'Canina Izq.'],
+                      ['protrusive', 'Protrusiva'],
+                    ] as [JawMotionMode, string][]
+                  ).map(([modeKey, label]) => (
+                    <button
+                      key={modeKey}
+                      onClick={() => setJawMotionMode(modeKey)}
+                      style={{
+                        padding: '3px 8px',
+                        fontSize: '0.72rem',
+                        borderRadius: '6px',
+                        border: '1px solid',
+                        borderColor: jawMotionMode === modeKey ? 'var(--accent-pink)' : '#444',
+                        background: jawMotionMode === modeKey ? 'rgba(236, 72, 153, 0.2)' : 'transparent',
+                        color: jawMotionMode === modeKey ? '#f472b6' : '#cbd5e1',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {jawMotionPhase && (
+                    <span style={{ fontSize: '0.74rem', color: '#4ade80', marginLeft: '4px', fontWeight: 500 }}>
+                      • {jawMotionPhase}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+
             <div className="slider-container" style={{ width: '100%', maxWidth: '400px' }}>
               <span className="slider-label">Apertura Manual</span>
               <div style={{ position: 'relative', flexGrow: 1, display: 'flex', alignItems: 'center' }}>
@@ -716,7 +776,10 @@ function App() {
                   min="0"
                   max="100"
                   value={jawOpen}
-                  onChange={(e) => setJawOpen(Number(e.target.value))}
+                  onChange={(e) => {
+                    if (jawMotionMode !== 'off') setJawMotionMode('off');
+                    setJawOpen(Number(e.target.value));
+                  }}
                   disabled={isInWorkflow || appState === 'POSITIONING' || appState === 'ORIENTING'}
                 />
               </div>
