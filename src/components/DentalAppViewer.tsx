@@ -4,6 +4,12 @@ import { OrbitControls, Environment, Html, TransformControls as DreiTransformCon
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import * as THREE from 'three';
 import STLModel from './STLModel';
+import {
+    buildExcursionTables,
+    sampleExcursionFrame,
+    updateDynamicContactHeatmap,
+    type ExcursionTables,
+} from '../engine/dynamicOcclusion';
 
 type AppState = 'IDLE' | 'POSITIONING' | 'ORIENTING' | 'PAINTING' | 'PRE_ALIGN' | 'SOLVING' | 'DONE';
 export type JawMotionMode = 'off' | 'auto' | 'right' | 'left' | 'protrusive';
@@ -159,24 +165,83 @@ const LoadedModels = forwardRef<DentalViewerRef, {
     const orientGroupRef = useRef<THREE.Group>(null);
     const lowerMotionGroupRef = useRef<THREE.Group>(null);
     const motionTimeRef = useRef(0);
+    const heatmapTimerRef = useRef(0);
     const lastPhaseRef = useRef('');
+    const excursionTablesRef = useRef<ExcursionTables | null>(null);
+    const savedMipHeatmapRef = useRef<{ upper: Float32Array; lower: Float32Array } | null>(null);
 
-    // Reset animation clock whenever jawMotionMode changes
+    // Invalidate cached excursion trajectories whenever occlusion or STLs change
+    useEffect(() => {
+        excursionTablesRef.current = null;
+        savedMipHeatmapRef.current = null;
+    }, [occlusionMatrix, stls, upperTransform]);
+
+    // Prepare contact-following tables on motion start, and restore MIP heatmap on motion stop
     useEffect(() => {
         motionTimeRef.current = 0;
+        heatmapTimerRef.current = 1.0; // trigger immediate first update
+
         if (jawMotionMode === 'off') {
             if (lowerMotionGroupRef.current) {
                 lowerMotionGroupRef.current.position.set(0, 0, 0);
                 lowerMotionGroupRef.current.rotation.set(0, 0, 0);
             }
+            // Restore original static MIP contact heatmap
+            if (savedMipHeatmapRef.current && geometries.length >= 2) {
+                const uAttr = geometries[0].attributes.contactDistance as THREE.BufferAttribute | undefined;
+                const lAttr = geometries[1].attributes.contactDistance as THREE.BufferAttribute | undefined;
+                if (uAttr && uAttr.array.length === savedMipHeatmapRef.current.upper.length) {
+                    (uAttr.array as Float32Array).set(savedMipHeatmapRef.current.upper);
+                    uAttr.needsUpdate = true;
+                }
+                if (lAttr && lAttr.array.length === savedMipHeatmapRef.current.lower.length) {
+                    (lAttr.array as Float32Array).set(savedMipHeatmapRef.current.lower);
+                    lAttr.needsUpdate = true;
+                }
+            }
             if (lastPhaseRef.current !== '') {
                 lastPhaseRef.current = '';
                 onJawMotionPhase?.('');
             }
+            return;
         }
-    }, [jawMotionMode, onJawMotionPhase]);
 
-    // Smooth 60 FPS mandibular excursion animation (Canine Guidance Right/Left + Protrusive)
+        if (appState === 'DONE' && !isSplitView && geometries.length >= 2) {
+            // Snapshot original MIP heatmap once before dynamic updates modify it
+            if (!savedMipHeatmapRef.current) {
+                const uAttr = geometries[0].attributes.contactDistance as THREE.BufferAttribute | undefined;
+                const lAttr = geometries[1].attributes.contactDistance as THREE.BufferAttribute | undefined;
+                if (uAttr && lAttr) {
+                    savedMipHeatmapRef.current = {
+                        upper: new Float32Array(uAttr.array as Float32Array),
+                        lower: new Float32Array(lAttr.array as Float32Array),
+                    };
+                }
+            }
+
+            // Build patient-specific BVH contact-guided excursion trajectories once
+            if (!excursionTablesRef.current) {
+                const upperMat = new THREE.Matrix4().compose(
+                    new THREE.Vector3(...(upperTransform ? upperTransform.position : [0, 0, 0])),
+                    new THREE.Quaternion().setFromEuler(
+                        new THREE.Euler(...(upperTransform ? upperTransform.rotation : [0, 0, 0]))
+                    ),
+                    new THREE.Vector3(1, 1, 1)
+                );
+                if (occlusionMatrix && !isCompareMode) {
+                    const occInv = new THREE.Matrix4().fromArray(occlusionMatrix).invert();
+                    upperMat.premultiply(occInv);
+                }
+                excursionTablesRef.current = buildExcursionTables(
+                    geometries[0],
+                    geometries[1],
+                    upperMat
+                );
+            }
+        }
+    }, [jawMotionMode, appState, isSplitView, geometries, occlusionMatrix, upperTransform, isCompareMode, onJawMotionPhase]);
+
+    // Smooth 60 FPS contact-guided mandibular excursions + live contact heatmap
     useFrame((_, delta) => {
         const grp = lowerMotionGroupRef.current;
         if (!grp) return;
@@ -189,8 +254,14 @@ const LoadedModels = forwardRef<DentalViewerRef, {
             return;
         }
 
-        motionTimeRef.current += Math.min(delta, 0.05);
-        const phaseDuration = 3.2; // seconds per excursion (out + back to MIP)
+        const tables = excursionTablesRef.current;
+        if (!tables || geometries.length < 2) return;
+
+        const dt = Math.min(delta, 0.05);
+        motionTimeRef.current += dt;
+        heatmapTimerRef.current += dt;
+
+        const phaseDuration = 3.8; // seconds per excursion (out to canine/incisal contact + back to MIP)
 
         let activePhase: 'right' | 'left' | 'protrusive';
         let localT: number;
@@ -213,26 +284,32 @@ const LoadedModels = forwardRef<DentalViewerRef, {
             localT = (motionTimeRef.current % phaseDuration) / phaseDuration;
         }
 
-        // Smooth ease-in-out curve: 0 -> 1 -> 0 (glides from MIP to edge-to-edge and back)
-        const ease = 0.5 * (1 - Math.cos(localT * Math.PI * 2));
+        // Smooth ease-in-out fraction u in [0, 1] -> glides from MIP out along tooth guidance and back
+        const u = 0.5 * (1 - Math.cos(localT * Math.PI * 2));
 
-        let label = '';
-        if (activePhase === 'right') {
-            // Guía Canina Derecha: lateral shift right (-X) + canine disclusion drop (-Y) + Bennett yaw/roll
-            label = 'Guía Canina Derecha';
-            grp.position.set(-3.8 * ease, -1.6 * ease, 0.4 * ease);
-            grp.rotation.set(0.015 * ease, 0.03 * ease, 0.025 * ease);
-        } else if (activePhase === 'left') {
-            // Guía Canina Izquierda: lateral shift left (+X) + canine disclusion drop (-Y) + Bennett yaw/roll
-            label = 'Guía Canina Izquierda';
-            grp.position.set(3.8 * ease, -1.6 * ease, 0.4 * ease);
-            grp.rotation.set(0.015 * ease, -0.03 * ease, -0.025 * ease);
-        } else {
-            // Protrusiva (Guía Incisal): forward glide (+Z) + Christensen posterior opening (-Y, +Rx)
-            label = 'Protrusiva (Guía Incisal)';
-            grp.position.set(0, -2.1 * ease, 4.4 * ease);
-            grp.rotation.set(0.038 * ease, 0, 0);
+        const table =
+            activePhase === 'right'
+                ? tables.right
+                : activePhase === 'left'
+                    ? tables.left
+                    : tables.protrusive;
+
+        const frame = sampleExcursionFrame(table, u);
+        grp.position.set(frame.tx, frame.ty, frame.tz);
+        grp.rotation.set(frame.rx, frame.ry, frame.rz);
+
+        // Update live contact heatmap (~9 Hz) so contact scale shifts dynamically on both arches
+        if (heatmapTimerRef.current >= 0.11) {
+            heatmapTimerRef.current = 0;
+            updateDynamicContactHeatmap(geometries[0], geometries[1], tables, frame);
         }
+
+        const label =
+            activePhase === 'right'
+                ? 'Guía Canina Derecha'
+                : activePhase === 'left'
+                    ? 'Guía Canina Izquierda'
+                    : 'Protrusiva (Guía Incisal)';
 
         if (label !== lastPhaseRef.current) {
             lastPhaseRef.current = label;
