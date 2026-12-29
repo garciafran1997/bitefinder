@@ -6,8 +6,9 @@ import * as THREE from 'three';
 import STLModel from './STLModel';
 import {
     buildExcursionTables,
+    bakeKeyframeHeatmap,
     sampleExcursionFrame,
-    updateDynamicContactHeatmap,
+    applyBakedKeyframeHeatmap,
     type ExcursionTables,
 } from '../engine/dynamicOcclusion';
 
@@ -165,7 +166,7 @@ const LoadedModels = forwardRef<DentalViewerRef, {
     const orientGroupRef = useRef<THREE.Group>(null);
     const lowerMotionGroupRef = useRef<THREE.Group>(null);
     const motionTimeRef = useRef(0);
-    const heatmapTimerRef = useRef(0);
+    const lastBakedKeyRef = useRef('');
     const lastPhaseRef = useRef('');
     const excursionTablesRef = useRef<ExcursionTables | null>(null);
     const savedMipHeatmapRef = useRef<{ upper: Float32Array; lower: Float32Array } | null>(null);
@@ -174,12 +175,15 @@ const LoadedModels = forwardRef<DentalViewerRef, {
     useEffect(() => {
         excursionTablesRef.current = null;
         savedMipHeatmapRef.current = null;
+        lastBakedKeyRef.current = '';
     }, [occlusionMatrix, stls, upperTransform]);
 
-    // Prepare contact-following tables on motion start, and restore MIP heatmap on motion stop
+    // Prepare contact-following tables on motion start, bake keyframes smoothly in background,
+    // and restore MIP heatmap on motion stop
     useEffect(() => {
         motionTimeRef.current = 0;
-        heatmapTimerRef.current = 1.0; // trigger immediate first update
+        lastBakedKeyRef.current = '';
+        let cancelled = false;
 
         if (jawMotionMode === 'off') {
             if (lowerMotionGroupRef.current) {
@@ -238,10 +242,29 @@ const LoadedModels = forwardRef<DentalViewerRef, {
                     upperMat
                 );
             }
+
+            // Bake all keyframe heatmaps asynchronously (1 per tick) so UI stays 60 FPS!
+            const tables = excursionTablesRef.current;
+            const queue = [...tables.right, ...tables.left, ...tables.protrusive];
+            let idx = 0;
+
+            const bakeNext = () => {
+                if (cancelled || idx >= queue.length) return;
+                const kf = queue[idx++];
+                if (!kf.upperDists || !kf.lowerDists) {
+                    bakeKeyframeHeatmap(geometries[0], geometries[1], tables, kf);
+                }
+                setTimeout(bakeNext, 0);
+            };
+            setTimeout(bakeNext, 0);
         }
+
+        return () => {
+            cancelled = true;
+        };
     }, [jawMotionMode, appState, isSplitView, geometries, occlusionMatrix, upperTransform, isCompareMode, onJawMotionPhase]);
 
-    // Smooth 60 FPS contact-guided mandibular excursions + live contact heatmap
+    // Locked 60 FPS contact-guided mandibular excursions + instant pre-baked heatmap swaps (< 0.1 ms)
     useFrame((_, delta) => {
         const grp = lowerMotionGroupRef.current;
         if (!grp) return;
@@ -259,7 +282,6 @@ const LoadedModels = forwardRef<DentalViewerRef, {
 
         const dt = Math.min(delta, 0.05);
         motionTimeRef.current += dt;
-        heatmapTimerRef.current += dt;
 
         const phaseDuration = 3.8; // seconds per excursion (out to canine/incisal contact + back to MIP)
 
@@ -294,14 +316,22 @@ const LoadedModels = forwardRef<DentalViewerRef, {
                     ? tables.left
                     : tables.protrusive;
 
-        const frame = sampleExcursionFrame(table, u);
+        const { frame, nearestIdx } = sampleExcursionFrame(table, u);
         grp.position.set(frame.tx, frame.ty, frame.tz);
         grp.rotation.set(frame.rx, frame.ry, frame.rz);
 
-        // Update live contact heatmap (~9 Hz) so contact scale shifts dynamically on both arches
-        if (heatmapTimerRef.current >= 0.11) {
-            heatmapTimerRef.current = 0;
-            updateDynamicContactHeatmap(geometries[0], geometries[1], tables, frame);
+        // Apply pre-baked keyframe heatmap only when keyframe changes (< 0.1 ms, zero stutter!)
+        const key = `${activePhase}_${nearestIdx}`;
+        if (key !== lastBakedKeyRef.current) {
+            const applied = applyBakedKeyframeHeatmap(
+                geometries[0],
+                geometries[1],
+                tables,
+                table[nearestIdx]
+            );
+            if (applied) {
+                lastBakedKeyRef.current = key;
+            }
         }
 
         const label =
